@@ -1,0 +1,43 @@
+{
+  "name": "gstrainer",
+  "version-string": "1.0.0",
+  "builtin-baseline": "70a7abe262134f51393f02966e80789a2305ce6f",
+  "dependencies": [
+    {
+      "name" : "gdal",
+      "version>=" : "3.11.4"
+    },
+    {
+      "name" : "osg",
+      "version>=" : "3.6.5#27"
+    },
+    {
+      "name": "cxxopts",
+      "version>=": "3.3.1#1"
+    },
+    {
+      "name": "eigen3",
+      "version>=": "3.4.0#5"
+    },
+    {
+      "name": "glm",
+      "version>=": "1.0.1#3"
+    },
+    {
+      "name": "nanoflann",
+      "version>=": "1.7.1"
+    },
+    {
+      "name": "nlohmann-json",
+      "version>=": "3.12.0"
+    },
+    {
+      "name": "vcpkg-cmake-config",
+      "version>=": "2024-05-23"
+    },
+    {
+      "name": "vcpkg-cmake",
+      "version>=": "2024-04-23"
+    }
+  ]
+}
