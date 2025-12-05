@@ -132,8 +132,10 @@ namespace scially
                 if (b3dm && b3dm->saveJson(*mStorage, mOutSRS.originENU()))
                 {
                     mB3dms.append(b3dm);
+                    qInfo("%s tile converted and saved successfully.", qUtf8Printable(tile->tileName()));
                     return true;
                 }
+                qWarning("%s tile FAILED to convert or save B3DM/JSON.", qUtf8Printable(tile->tileName()));
                 return false;
             });
             workFutures.append(f);

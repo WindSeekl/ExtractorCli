@@ -16,6 +16,9 @@
 #include <osgDB/WriteFile>
 #include <osgDB/FileUtils>
 #include <osgDB/ReaderWriter>
+#include <QDebug>
+#include <osgDB/Options> // 引入 osgDB::Options
+#include <QDir>         // 引入 QDir
 
 namespace scially
 {
@@ -110,6 +113,8 @@ namespace scially
             return {};
         }
 
+        // 【修正：移除全局 setOptions 调用，避免符号解析错误】
+
         generateOSGNodeInPyramid(nodes<OSGIndexNode>());
 
         QThreadPool threadPool;
@@ -153,13 +158,15 @@ namespace scially
         return b3dms;
     }
 
-    // 这个访问器现在变得不那么重要了，因为我们会在写入文件时直接打包纹理
+    // 【修正 2：删除 TextureManagementVisitor 的文件写入逻辑】
     class TextureManagementVisitor : public osg::NodeVisitor
     {
     public:
         TextureManagementVisitor(const std::filesystem::path& destDir)
             : osg::NodeVisitor(TRAVERSE_ALL_CHILDREN)
-            , m_destDir(destDir) {}
+              , m_destDir(destDir)
+        {
+        }
 
         void apply(osg::Node& node) override
         {
@@ -175,21 +182,15 @@ namespace scially
                         osg::Image* image = texture->getImage();
                         std::filesystem::path originalFileName(image->getFileName());
 
-                        if (!originalFileName.empty()) {
-                            std::filesystem::path filename = originalFileName.filename();
-                            std::filesystem::path fullOutputPath = m_destDir / filename;
-
-                            // 无条件写入所有带文件名的纹理
-                            std::cout << "Writing texture to: " << fullOutputPath.string() << std::endl;
-                            bool success = osgDB::writeImageFile(*image, fullOutputPath.string());
-                            if (!success) {
-                                std::cerr << "CRITICAL ERROR: Failed to write texture file: " << fullOutputPath.string() << std::endl;
-                            } else {
-                                std::cout << "SUCCESS: Texture written to: " << fullOutputPath.string() << std::endl;
-                            }
+                        if (!originalFileName.empty())
+                        {
+                            // 只取文件名部分，作为 B3DM 内部引用的相对路径
+                            std::filesystem::path imageRelativePath = originalFileName.filename();
 
                             // 确保纹理的路径设置为相对于当前输出目录的路径
-                            image->setFileName(filename.string());
+                            image->setFileName(imageRelativePath.string());
+
+                            // 移除导致 F 盘错误的 osgDB::writeImageFile 调用
                         }
                     }
                 }
@@ -218,11 +219,15 @@ namespace scially
             double maxGeometricError = 0;
             osg::BoundingBoxd box;
 
-            std::filesystem::path outOsgbPath(topNode->absoluteNodePath(".osgb").toStdString());
+            // 恢复原始路径逻辑（避免引入 TileStorageDisk 编译问题）
+            QString relativeNodePath = topNode->absoluteNodePath(".osgb");
+
+            std::filesystem::path outOsgbPath(relativeNodePath.toStdString());
             std::filesystem::path outDirPath = outOsgbPath.parent_path();
 
             try
             {
+                // 确保创建正确的目录结构
                 if (!std::filesystem::exists(outDirPath))
                 {
                     std::filesystem::create_directories(outDirPath);
@@ -245,19 +250,25 @@ namespace scially
                         std::filesystem::path originalDir = originalOsgbPath.parent_path();
 
                         // 使用 ReaderWriter::Options 为本次读取操作指定搜索路径
-                        osg::ref_ptr<osgDB::ReaderWriter::Options> options = new osgDB::ReaderWriter::Options(originalDir.string());
+                        osg::ref_ptr<osgDB::ReaderWriter::Options> options = new osgDB::ReaderWriter::Options(
+                            originalDir.string());
+
+                        // 【修正 3：读取子节点时添加选项，解决 F 盘读取问题】
+                        options->setOptionString("NoTextureFileNameCheck=TRUE");
 
                         // 加载子模型，并传递 Options
                         osg::ref_ptr<osg::Node> childNode = osgDB::readRefNodeFile(originalOsgbPath.string(), options);
 
                         if (childNode)
                         {
-                            // 遍历子模型，确保其纹理被复制到父模型目录
+                            // 遍历子模型，修正纹理路径 (不再写入文件)
                             TextureManagementVisitor copyVisitor(outDirPath);
                             childNode->accept(copyVisitor);
 
                             group->addChild(childNode);
-                        } else {
+                        }
+                        else
+                        {
                             std::cerr << "Failed to read child node: " << originalOsgbPath.string() << std::endl;
                         }
                     }
@@ -274,8 +285,8 @@ namespace scially
             OSGSimplify simp(*group);
             simp.simplify(1.0 / mMaxZ);
 
-            // 关键修正: 使用 Options 强制将纹理数据打包到 osgb 文件中
-            osg::ref_ptr<osgDB::Options> writeOptions = new osgDB::Options("WriteImageHint=IncludeData");
+            // 【修正 4：写入 OSGB 时添加选项，解决 F 盘写入问题】
+            osg::ref_ptr<osgDB::Options> writeOptions = new osgDB::Options("WriteImageHint=IncludeData NoTextureFileNameCheck=TRUE");
             bool writeSuccess = osgDB::writeNodeFile(*group, outOsgbPath.string(), writeOptions);
 
             if (writeSuccess)

@@ -10,6 +10,7 @@ add_library(Commons
 	STATIC 
     ${Commons_Sources}
     ${Commons_Headers}
+		../../include/Commons/TextureRemoveVisitor.h
 )
 
 target_compile_features(
