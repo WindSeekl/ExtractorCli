@@ -1,9 +1,11 @@
-file(GLOB OSGConvert_Sources
-	"${CMAKE_CURRENT_LIST_DIR}/*.cpp"
+set(OSGConvert_Sources
+	"OSGExtractorBridge.cpp"
+	"OSGParseVisitor.cpp"
 )
 
-file(GLOB OSGConvert_Headers
-	"${PROJECT_SOURCE_DIR}/include/OSGBConvert/*.h"
+set(OSGConvert_Headers
+	"${PROJECT_SOURCE_DIR}/include/OSGConvert/OSGExtractorBridge.h"
+	"${PROJECT_SOURCE_DIR}/include/OSGConvert/OSGParseVisitor.h"
 )
 
 add_library(OSGConvert 
@@ -19,17 +21,15 @@ target_compile_features(
 target_include_directories(
 	OSGConvert PUBLIC 
 	"${PROJECT_SOURCE_DIR}/include/OSGConvert"
-	${OPENSCENEGRAPH_INCLUDE_DIRS}
 )
 
 target_link_libraries(OSGConvert 
 	PUBLIC 
-	Qt5::Core 
-	Qt5::Xml
-	Qt5::Concurrent
-	CesiumReadWrite
 	CesiumMath
 	CesiumGLTF
-    Commons
-	${OPENSCENEGRAPH_LIBRARIES}
+	osg::osg 
+    osg::osgDB 
+    osg::osgUtil
+    OpenThreads::OpenThreads
+    nlohmann_json::nlohmann_json
 )

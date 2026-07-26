@@ -1,220 +1,221 @@
-#include "OSGParseVisitor.h"
-
-#include <osg/Node>
-#include <osg/Geode>
-#include <osg/PagedLOD>
-#include <osg/StateSet>
-#include <osg/Drawable>
-#include <osg/Geometry>
-#include <osg/CullFace>
-#include <osg/Texture2D>
+#include "OSGConvert/OSGParseVisitor.h"
 #include <osgDB/ReadFile>
-#include <osgUtil/SmoothingVisitor>
-
-#include <QtDebug>
+#include <osg/Geometry>
+#include <osg/Texture2D>
+#include <osg/Material>
+#include <osg/TriangleIndexFunctor>
+#include <osgUtil/MeshOptimizers>
+#include <iostream>
 
 namespace scially {
-	void OSGParseVisitor::apply(osg::Node& node)  {
-		traverse(node);
-	}
 
-	void OSGParseVisitor::apply(osg::Geode& geode) {
-		for (size_t i = 0; i < geode.getNumDrawables(); i++) {
-			auto mesh = createMesh(geode.getDrawable(i));
+namespace {
+    osg::Vec3f readNormal(const osg::Vec3Array* normals, unsigned int index) {
+        if (!normals || index >= normals->size()) {
+            return osg::Vec3f(0.0f, 0.0f, 1.0f);
+        }
+        return (*normals)[index];
+    }
 
-            if (mesh.has_value()) {
-                if (!mesh->texcoords.isEmpty()) {
-                    meshes.append(*mesh);
-				}
-			}
-		}
-	}
+    osg::Vec3f readVertex(const osg::Array* vertices, unsigned int index) {
+        if (const auto* values = dynamic_cast<const osg::Vec3Array*>(vertices)) {
+            if (index < values->size()) {
+                return (*values)[index];
+            }
+        }
+        if (const auto* values = dynamic_cast<const osg::Vec3dArray*>(vertices)) {
+            if (index < values->size()) {
+                const osg::Vec3d& value = (*values)[index];
+                return osg::Vec3f(static_cast<float>(value.x()), static_cast<float>(value.y()), static_cast<float>(value.z()));
+            }
+        }
+        return osg::Vec3f();
+    }
 
-	void OSGParseVisitor::apply(osg::PagedLOD& lod) {
-		if (!mSkipLOD) {
-			apply(static_cast<osg::Node&>(lod));
-		}
-	}
+    bool hasVertex(const osg::Array* vertices, unsigned int index) {
+        if (const auto* values = dynamic_cast<const osg::Vec3Array*>(vertices)) {
+            return index < values->size();
+        }
+        if (const auto* values = dynamic_cast<const osg::Vec3dArray*>(vertices)) {
+            return index < values->size();
+        }
+        return false;
+    }
 
-    std::optional<CesiumMaterial> OSGParseVisitor::createMaterial(const osg::StateSet* ss) {
-		if (ss == nullptr)
-            return std::nullopt;
+    bool emptyVertices(const osg::Array* vertices) {
+        if (const auto* values = dynamic_cast<const osg::Vec3Array*>(vertices)) {
+            return values->empty();
+        }
+        if (const auto* values = dynamic_cast<const osg::Vec3dArray*>(vertices)) {
+            return values->empty();
+        }
+        return true;
+    }
 
-		const osg::Texture2D* texture = dynamic_cast<const osg::Texture2D*>(
-			ss->getTextureAttribute(0, osg::StateAttribute::TEXTURE)
-			);
-
-		if (texture == nullptr)
-            return std::nullopt;
-
-		auto img = texture->getImage();
-		if (img == nullptr) {
-			qWarning("image in texture of model is empty");
-            return std::nullopt;
-		}
-
-		if (!mOSGMaterialToCesiumMaterial.contains(img)) {
-            CesiumTexture texture;
-            if (texture.importFromOSGImage(img)) {
-                CesiumMaterial material;
-                material.baseColorTexture = texture;
-
-				mOSGMaterialToCesiumMaterial[img] = material;
-				return material;
-			}
-		}
-		
-		return mOSGMaterialToCesiumMaterial[img];
-		
-	}
-
-    std::optional<CesiumMesh> OSGParseVisitor::createMesh(const osg::Drawable* draw) {
-		if (draw == nullptr)
-            return std::nullopt;
-
-		const osg::Geometry* geom = draw->asGeometry();
-		if (geom == nullptr)
-            return std::nullopt;
-
-		const osg::MatrixList mats = geom->getWorldMatrices();
-		const osg::Matrix mat = mats.empty() ? osg::Matrix::identity() : mats[0];
-		const osg::Array* vertex = geom->getVertexArray();
-		if (vertex == nullptr)
-            return std::nullopt;
-
-        CesiumMesh rmesh;
-		// vertex copy
-		{
-			uint32_t vertexCount = vertex->getNumElements();
-            rmesh.vertex.resize(vertexCount);
-            std::memcpy(rmesh.vertex.data()
-				, vertex->getDataPointer()
-				, vertex->getTotalDataSize());
-
-			bool needTransform = !mat.isIdentity();
-            for (auto& v : rmesh.vertex) {
-				if (needTransform) {
-					v = v * mat;
-				}
-
-				if (mTransformer) {
-					v = mTransformer->transform(v);
-					v -= mTileCenter;
-				}
-			}
-		}
-
-		// normal copy
-		{
-			const osg::Array* normals = geom->getNormalArray();
-			if (!normals && !mNoLight) {
-				osg::Geometry* geomWithSmoothNoramals = const_cast<osg::Geometry*>(geom);
-				osgUtil::SmoothingVisitor::smooth(*geomWithSmoothNoramals);
-				normals = geom->getNormalArray();
-			}
-
-			if (normals) {
-                rmesh.normals.resize(normals->getNumElements());
-                std::memcpy(rmesh.normals.data()
-					, normals->getDataPointer()
-					, normals->getTotalDataSize());
-			}
-		}
-
-		// texture coord copy
-		{
-			const osg::Array* uvs = geom->getTexCoordArray(0);
-			if (uvs) {
-                rmesh.texcoords.resize(uvs->getNumElements());
-				switch(uvs->getType()) {
-				case osg::Array::Vec2ArrayType:
-                    std::memcpy(rmesh.texcoords.data()
-						, uvs->getDataPointer()
-						, uvs->getTotalDataSize());
-					break;
-				default:
-					auto p = static_cast<const uchar*>(uvs->getDataPointer());
-					for (size_t i = 0; i < uvs->getNumElements(); i++) {
-						const float* uv = reinterpret_cast<const float*>(p + uvs->getElementSize() * i);
-                        rmesh.texcoords[i].x() = *uv;
-                        rmesh.texcoords[i].y() = *(uv + 1);
-					}
-					break;
-				}
-			}
-		}
-
-		// vertex index copy 
-		{
-			for (size_t i = 0; i < geom->getNumPrimitiveSets(); i++) {
-				const osg::PrimitiveSet* primitive = geom->getPrimitiveSet(i);
-				if (primitive == nullptr)
-					continue;
-
-				switch (primitive->getMode()) {
-				case GL_TRIANGLES:
-					for (size_t i = 0; i < primitive->getNumIndices() / 3; i++) {
-                        const uint32_t i0 = primitive->index(i * 3);
-                        const uint32_t i1 = primitive->index(i * 3 + 1);
-                        const uint32_t i2 = primitive->index(i * 3 + 2);
-
-                        rmesh.indices.append(i2);
-                        rmesh.indices.append(i1);
-                        rmesh.indices.append(i0);
-					}
-					break;
-				case GL_TRIANGLE_STRIP:
-					for (uint32_t i = 0; i < primitive->getNumIndices() - 2; i++) {
-                        const uint32_t i0 = primitive->index(i);
-                        const uint32_t i1 = primitive->index(i + 1);
-                        const uint32_t i2 = primitive->index(i + 2);
-
-						if (i % 2 == 1) {
-                            rmesh.indices.append(i1);
-                            rmesh.indices.append(i0);
-                            rmesh.indices.append(i2);
-						}
-						else {
-                            rmesh.indices.append(i0);
-                            rmesh.indices.append(i1);
-                            rmesh.indices.append(i2);
-						}
-					}
-					break;
-				default:
-					qCritical("primitive mode isn't triangle");
-					continue;
-				}
-			}
-		}
-
-		// material create 
-		{
-            auto material = createMaterial(draw->getStateSet());
-
-            if (!material.has_value())
-                material.emplace();
-
-            if (!material->baseColorTexture.has_value()) {
-                material->baseColorTexture.emplace();
-                material->baseColorTexture->width = 4;
-                material->baseColorTexture->height = 4;
-                material->baseColorTexture->makeFakeTexture(255);
-			}
-
-            rmesh.material = *material;
-		}
-
-		return rmesh;
-	}
-
-	QList<CesiumMesh> OSGBtoCesiumMesh(
-		osg::Node& osgNode,
-		const osg::Vec3d& tileCenter,
-		const SpatialTransform& transform) {
-
-		OSGParseVisitor loader(tileCenter, &transform);
-		osgNode.accept(loader);
-		return loader.meshes;
-	}
+    osg::Vec2f readTexcoord(const osg::Vec2Array* texcoords, unsigned int index) {
+        if (!texcoords || index >= texcoords->size()) {
+            return osg::Vec2f(0.0f, 0.0f);
+        }
+        return (*texcoords)[index];
+    }
 }
+
+std::vector<CesiumMesh> OSGBtoCesiumMesh(
+    const std::string& osgFile,
+    const osg::Vec3d& tileCenter,
+    const SpatialTransform& transform,
+    std::string* errorMessage) {
+    osg::ref_ptr<osg::Node> root = osgDB::readNodeFile(osgFile);
+    if (!root) return {};
+    return OSGBtoCesiumMesh(*root, tileCenter, transform, errorMessage);
+}
+
+std::vector<CesiumMesh> OSGBtoCesiumMesh(
+    osg::Node& osgNode,
+    const osg::Vec3d& tileCenter,
+    const SpatialTransform& transform,
+    std::string* errorMessage) {
+    OSGParseVisitor visitor(tileCenter, &transform);
+    osgNode.accept(visitor);
+    if (!visitor.textureImportError().empty()) {
+        if (errorMessage) *errorMessage = visitor.textureImportError();
+        return {};
+    }
+    return visitor.meshes;
+}
+
+void OSGParseVisitor::apply(osg::Node& node) {
+    pushStateSet(node.getStateSet());
+    traverse(node);
+    popStateSet();
+}
+
+void OSGParseVisitor::apply(osg::MatrixTransform& transform) {
+    pushStateSet(transform.getStateSet());
+    // OSG vertices are often stored in a child-local frame.  Omitting this
+    // transform places each drawable at its local origin and tears the scene
+    // into disconnected triangles after export.
+    mTransformStack.push_back(currentTransform() * transform.getMatrix());
+    traverse(transform);
+    mTransformStack.pop_back();
+    popStateSet();
+}
+
+void OSGParseVisitor::apply(osg::Geode& geode) {
+    pushStateSet(geode.getStateSet());
+    for (unsigned int i = 0; i < geode.getNumDrawables(); ++i) {
+        const osg::Drawable* drawable = geode.getDrawable(i);
+        auto mesh = createMesh(drawable, effectiveStateSet(drawable ? drawable->getStateSet() : nullptr));
+        if (mesh) {
+            meshes.push_back(*mesh);
+        }
+    }
+    traverse(geode);
+    popStateSet();
+}
+
+void OSGParseVisitor::apply(osg::PagedLOD& lod) {
+    traverse(lod);
+}
+
+void OSGParseVisitor::pushStateSet(const osg::StateSet* ss) {
+    if (ss) mStateSetStack.push_back(ss);
+}
+
+void OSGParseVisitor::popStateSet() {
+    if (!mStateSetStack.empty()) mStateSetStack.pop_back();
+}
+
+const osg::Matrixd& OSGParseVisitor::currentTransform() const {
+    return mTransformStack.back();
+}
+
+const osg::StateSet* OSGParseVisitor::effectiveStateSet(const osg::StateSet* local) const {
+    if (local) return local;
+    if (!mStateSetStack.empty()) return mStateSetStack.back();
+    return nullptr;
+}
+
+std::optional<CesiumMaterial> OSGParseVisitor::createMaterial(const osg::StateSet* ss) {
+    if (!ss) return std::nullopt;
+    CesiumMaterial mat;
+
+    // Fixed: Use const dynamic_cast to match OSG API
+    const osg::StateAttribute* attr = ss->getTextureAttribute(0, osg::StateAttribute::TEXTURE);
+    const osg::Texture2D* tex2d = dynamic_cast<const osg::Texture2D*>(attr);
+
+    if (tex2d && tex2d->getImage()) {
+        CesiumTexture ct;
+        std::string textureError;
+        if (!ct.importFromOSGImage(tex2d->getImage(), &textureError)) {
+            if (mTextureImportError.empty()) mTextureImportError = textureError;
+            return std::nullopt;
+        }
+        mat.baseColorTexture = ct;
+    }
+    return mat;
+}
+
+std::optional<CesiumMesh> OSGParseVisitor::createMesh(const osg::Drawable* draw, const osg::StateSet* ss) {
+    const osg::Geometry* geom = draw ? draw->asGeometry() : nullptr;
+    if (!geom) return std::nullopt;
+
+    CesiumMesh mesh;
+    const osg::Array* vertices = geom->getVertexArray();
+    const osg::Vec3Array* normals = dynamic_cast<const osg::Vec3Array*>(geom->getNormalArray());
+    const osg::Vec2Array* texcoords = dynamic_cast<const osg::Vec2Array*>(geom->getTexCoordArray(0));
+    if (!vertices || emptyVertices(vertices)) {
+        return std::nullopt;
+    }
+
+    // Material
+    auto mat = createMaterial(ss);
+    if (mat) mesh.material = *mat;
+
+    struct TriangleCollector {
+        const osg::Array* vertices = nullptr;
+        const osg::Vec3Array* normals = nullptr;
+        const osg::Vec2Array* texcoords = nullptr;
+        CesiumMesh* mesh = nullptr;
+        const osg::Matrixd* transform = nullptr;
+
+        void appendVertex(unsigned int sourceIndex) const {
+            if (!vertices || !hasVertex(vertices, sourceIndex)) {
+                return;
+            }
+
+            const osg::Vec3f sourceVertex = readVertex(vertices, sourceIndex);
+            const osg::Vec3d transformedVertex = osg::Vec3d(sourceVertex.x(), sourceVertex.y(), sourceVertex.z()) * *transform;
+            mesh->vertex.push_back(osg::Vec3f(static_cast<float>(transformedVertex.x()),
+                                               static_cast<float>(transformedVertex.y()),
+                                               static_cast<float>(transformedVertex.z())));
+            mesh->normals.push_back(readNormal(normals, sourceIndex));
+            mesh->texcoords.push_back(readTexcoord(texcoords, sourceIndex));
+            mesh->indices.push_back(static_cast<uint32_t>(mesh->vertex.size() - 1));
+        }
+
+        void operator()(unsigned int a, unsigned int b, unsigned int c) const {
+            appendVertex(a);
+            appendVertex(b);
+            appendVertex(c);
+        }
+    };
+
+    TriangleCollector collector;
+    collector.vertices = vertices;
+    collector.normals = normals;
+    collector.texcoords = texcoords;
+    collector.mesh = &mesh;
+    collector.transform = &currentTransform();
+    osg::TriangleIndexFunctor<TriangleCollector> functor;
+    static_cast<TriangleCollector&>(functor) = collector;
+    geom->accept(functor);
+
+    if (mesh.vertex.empty() || mesh.indices.empty()) {
+        return std::nullopt;
+    }
+
+    return mesh;
+}
+
+} // namespace scially

@@ -1,15 +1,15 @@
-file(GLOB Cesium_Sources
+file(GLOB MATH_SOURCES
 	"${CMAKE_CURRENT_LIST_DIR}/*.cpp"
 )
 
-file(GLOB Cesium_Headers
+file(GLOB MATH_HEADERS
 	"${PROJECT_SOURCE_DIR}/include/CesiumMath/*.h"
 )
 
-add_library(CesiumMath
+add_library(CesiumMath 
 	STATIC 
-	${Cesium_Sources}
-	${Cesium_Headers}
+	${MATH_SOURCES}
+	${MATH_HEADERS}
 )
 
 target_compile_features(
@@ -17,15 +17,12 @@ target_compile_features(
 )
 
 target_include_directories(
-	CesiumMath
-	PUBLIC 
+	CesiumMath PUBLIC 
 	"${PROJECT_SOURCE_DIR}/include"
-	${OPENSCENEGRAPH_INCLUDE_DIRS}
-	${GDAL_INCLUDE_DIRS}
 )
 
-target_link_libraries(CesiumMath
+# Linked OSG for matrix calculations (Qt remains purged)
+target_link_libraries(CesiumMath 
 	PUBLIC 
-	Qt5::Core 
-	${GDAL_LIBRARIES}
+    osg::osg
 )

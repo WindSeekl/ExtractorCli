@@ -1,5 +1,6 @@
 #pragma once
 
+#include "CesiumGLTFWindows.h"
 #include "CesiumMaterial.h"
 #include "CesiumTexture.h"
 
@@ -10,29 +11,28 @@
 #include <osg/Vec3f>
 #include <osg/Vec4f>
 
-#include <QByteArray>
-#include <QSharedPointer>
-#include <QString>
-#include <QVector>
+#include <string>
+#include <vector>
+#include <memory>
+#include <cstdint>
 
 namespace scially {
 	class CesiumMesh {
 	public:
-		using Ptr = QSharedPointer<CesiumMesh>;
-		static QByteArray toGltfBinaryWithNoPack(
-			const QList<CesiumMesh>& meshes, 
-			const osg::Vec3d& center);
-		static QByteArray toB3DM(
-			const QByteArray& glb, 
-			const osg::Vec3d& center);
+		using Ptr = std::shared_ptr<CesiumMesh>;
+		// Writes the same self-contained GLB/B3DM layout used by the legacy
+		// converter. Full leaves use this path so their source textures and UVs
+		// are not passed through the Java atlas/repack stage.
+		static std::vector<std::uint8_t> toB3dmWithNoPack(
+			const std::vector<CesiumMesh>& meshes, const osg::Vec3d& center);
 
 		struct VertexData {
-			QString name;
-			QVector<float> values;
+			std::string name;
+			std::vector<float> values;
 		};
 	
 		// find VertexData by name, if not find, make it and append to datas
-        VertexData& findVertexDataByName(const QString& name);
+        VertexData& findVertexDataByName(const std::string& name);
 
 		void addMesh(const CesiumMesh& mesh);
 		bool duplicateVertex(uint32_t idx);
@@ -42,19 +42,18 @@ namespace scially {
 
 		osg::BoundingBoxd boundingBox() const;
 
-        QVector<VertexData> vertexDatas;
-		QVector<osg::Vec3f> vertex;
-		QVector<osg::Vec3f> normals;
-		QVector<osg::Vec2f> texcoords;
-		QVector<float> batchIDs;
-		QVector<uint32_t> indices;
-		QString vertexDataAttribute = "CUSTOM";
+        std::vector<VertexData> vertexDatas;
+		std::vector<osg::Vec3f> vertex;
+		std::vector<osg::Vec3f> normals;
+		std::vector<osg::Vec2f> texcoords;
+		std::vector<float> batchIDs;
+		std::vector<uint32_t> indices;
+		std::string vertexDataAttribute = "CUSTOM";
         CesiumMaterial material;
 
 		osg::Matrixd tileCoordinateSystemToWorld;
 
 	private:
-		
 		void nanToZero();
 	};
 }

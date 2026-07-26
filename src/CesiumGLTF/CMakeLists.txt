@@ -12,6 +12,10 @@ add_library(CesiumGLTF
 	${Cesium_Headers}
 )
 
+target_compile_definitions(
+	CesiumGLTF PUBLIC WIN32_LEAN_AND_MEAN NOMINMAX
+)
+
 target_compile_features(
 	CesiumGLTF PUBLIC cxx_std_17
 )
@@ -20,11 +24,10 @@ target_include_directories(
 	CesiumGLTF
 	PUBLIC 
 	"${PROJECT_SOURCE_DIR}/include"
-	${OPENSCENEGRAPH_INCLUDE_DIRS}
 )
 
 target_link_libraries(CesiumGLTF
 	PUBLIC 
-	Qt5::Core 
 	tinygltf
+    osg::osg
 )

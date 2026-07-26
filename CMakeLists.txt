@@ -1,38 +1,64 @@
 cmake_minimum_required(VERSION 3.10)
-project(Cesium3DTilesConverter VERSION 3.1.2)
+project(ExtractorCli VERSION 1.0.0)
 
-set(CMAKE_TOOLCHAIN_FILE "D:/cddlib/vcpkg/scripts/buildsystems/vcpkg.cmake")
+set(VCPKG_TARGET_TRIPLET "x64-windows" CACHE STRING "vcpkg target triplet")
+set(VCPKG_BASE "${PROJECT_SOURCE_DIR}/vcpkg_installed/${VCPKG_TARGET_TRIPLET}"
+    CACHE PATH "Path to the installed vcpkg triplet")
+set(VCPKG_INC  "${VCPKG_BASE}/include")
+set(VCPKG_LIB  "${VCPKG_BASE}/lib")
 
-set(Qt5_DIR "D:/qt5/5.15.2/msvc2019_64/lib/cmake/Qt5")
-
-
+# Force CMake to find packages in vcpkg-installed
+list(APPEND CMAKE_PREFIX_PATH "${VCPKG_BASE}")
 set(CMAKE_MODULE_PATH "${PROJECT_SOURCE_DIR}/cmake" ${CMAKE_MODULE_PATH})
-set(BUILD_TESTS ON CACHE BOOL "Build tests")
+include(QtRuntimeLibraryFunction) 
+
+set(BUILD_TESTS OFF CACHE BOOL "Build tests")
+
+if(MSVC)
+    # Aggressive compatibility for legacy OSG headers with MSVC 2026
+    add_compile_options(/permissive)
+    add_compile_options(/Zc:twoPhase-)
+    add_compile_options(/EHsc)
+    add_compile_definitions(_CRT_SECURE_NO_WARNINGS)
+endif()
 
 configure_file(
         "${PROJECT_SOURCE_DIR}/include/Commons/Version.h.in"
         "${PROJECT_SOURCE_DIR}/include/Commons/Version.h"
 )
 
-set(GDAL_USE_CXX_API ON)
-find_package(GDAL REQUIRED)
-find_package(OpenSceneGraph
-        REQUIRED
-        COMPONENTS osg osgDB osgUtil)
+# nlohmann_json
+find_package(nlohmann_json REQUIRED)
 
-find_package(Qt5
-        REQUIRED
-        COMPONENTS Core Xml Concurrent Test)
+# Manual target definitions
+add_library(osg::osg UNKNOWN IMPORTED)
+set_target_properties(osg::osg PROPERTIES 
+    IMPORTED_LOCATION "${VCPKG_LIB}/osg.lib"
+    INTERFACE_INCLUDE_DIRECTORIES "${VCPKG_INC}")
 
+add_library(osg::osgDB UNKNOWN IMPORTED)
+set_target_properties(osg::osgDB PROPERTIES 
+    IMPORTED_LOCATION "${VCPKG_LIB}/osgDB.lib"
+    INTERFACE_INCLUDE_DIRECTORIES "${VCPKG_INC}")
 
-set(CMAKE_AUTOMOC ON)
-set(CMAKE_AUTOUIC ON)
-set(CMAKE_AUTORCC ON)
+add_library(osg::osgUtil UNKNOWN IMPORTED)
+set_target_properties(osg::osgUtil PROPERTIES 
+    IMPORTED_LOCATION "${VCPKG_LIB}/osgUtil.lib"
+    INTERFACE_INCLUDE_DIRECTORIES "${VCPKG_INC}")
+
+add_library(OpenThreads::OpenThreads UNKNOWN IMPORTED)
+set_target_properties(OpenThreads::OpenThreads PROPERTIES
+    IMPORTED_LOCATION "${VCPKG_LIB}/OpenThreads.lib"
+    INTERFACE_INCLUDE_DIRECTORIES "${VCPKG_INC}")
+
+add_library(GDAL::GDAL UNKNOWN IMPORTED)
+set_target_properties(GDAL::GDAL PROPERTIES 
+    IMPORTED_LOCATION "${VCPKG_LIB}/gdal.lib"
+    INTERFACE_INCLUDE_DIRECTORIES "${VCPKG_INC}")
 
 add_subdirectory(thirdparty)
-add_subdirectory(src)
-
-if(BUILD_TESTS)
-    enable_testing(${BUILD_TESTS})
-    add_subdirectory(tests)
-endif()
+add_subdirectory(src/CesiumMath)
+add_subdirectory(src/CesiumGLTF)
+add_subdirectory(src/Commons)
+add_subdirectory(src/OSGConvert)
+add_subdirectory(src/ExtractorCli)

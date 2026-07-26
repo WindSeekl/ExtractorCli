@@ -1,16 +1,15 @@
-file(GLOB Commons_Sources
-	"${CMAKE_CURRENT_LIST_DIR}/*.cpp"
+set(Commons_Sources
+	"OSGSimplify.cpp"
 )
 
 file(GLOB Commons_Headers
-	"${PROJECT_SOURCE_DIR}/include/CommonIO/*.h"
+	"${PROJECT_SOURCE_DIR}/include/Commons/*.h"
 )
 
 add_library(Commons
 	STATIC 
     ${Commons_Sources}
     ${Commons_Headers}
-		../../include/Commons/TextureRemoveVisitor.h
 )
 
 target_compile_features(
@@ -20,13 +19,11 @@ target_compile_features(
 target_include_directories(
     Commons PUBLIC
 	"${PROJECT_SOURCE_DIR}/include"
-	${GDAL_INCLUDE_DIRS}
-	${OPENSCENEGRAPH_INCLUDE_DIRS}
 )
 
 target_link_libraries(Commons
 	PUBLIC
-	Qt5::Core
-	${OPENSCENEGRAPH_LIBRARIES}
-	${GDAL_LIBRARIES}
+	osg::osg
+    osg::osgUtil
+    GDAL::GDAL
 )

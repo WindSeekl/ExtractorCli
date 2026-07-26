@@ -1,17 +1,15 @@
 #pragma once
 
+#include "CesiumGLTFWindows.h"
 #include "CesiumTexture.h"
-
 #include <osg/Vec4f>
-
-#include <QSharedPointer>
-#include <QString>
-
+#include <memory>
+#include <string>
 #include <optional>
 
 namespace scially {
 	struct CesiumMaterial {
-		using Ptr = QSharedPointer<CesiumMaterial>;
+		using Ptr = std::shared_ptr<CesiumMaterial>;
 
 		osg::Vec4f baseColorFactor = osg::Vec4f(1, 1, 1, 1);
 		float metallicFactor = 0;

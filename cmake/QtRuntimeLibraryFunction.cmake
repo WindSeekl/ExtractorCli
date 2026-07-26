@@ -1,13 +1,18 @@
-macro(link_qt_library target)
-    if (WIN32)
-        get_target_property(QT5_QMAKE_EXECUTABLE Qt5::qmake IMPORTED_LOCATION)
-        get_filename_component(QT5_WINDEPLOYQT_EXECUTABLE ${QT5_QMAKE_EXECUTABLE} PATH)
-        set(QT5_WINDEPLOYQT_EXECUTABLE "${QT5_WINDEPLOYQT_EXECUTABLE}/windeployqt.exe")
+# Consolidated deployment macros for framework-free build
 
+macro(deploy_osg_runtime target)
+    if (WIN32)
+        # Copy ALL DLLs from project-local vcpkg bin dir to ensure transitive dependencies
         add_custom_command(TARGET ${target} POST_BUILD
-            COMMAND ${QT5_WINDEPLOYQT_EXECUTABLE} $<TARGET_FILE_DIR:${target}>)
-    endif(WIN32)
-endmacro(link_qt_library)
+            COMMAND ${CMAKE_COMMAND} -E copy_directory_if_different
+                "${VCPKG_BASE}/plugins/osgPlugins-3.6.5"
+                $<TARGET_FILE_DIR:${target}>/osgPlugins-3.6.5
+            COMMAND ${CMAKE_COMMAND} -E copy_directory_if_different
+                "${VCPKG_BASE}/bin"
+                $<TARGET_FILE_DIR:${target}>
+        )
+    endif()
+endmacro()
 
 macro(copy_gdal_data target)
     add_custom_command(TARGET ${target} POST_BUILD
