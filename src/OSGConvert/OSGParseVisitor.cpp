@@ -115,7 +115,11 @@ void OSGParseVisitor::apply(osg::Geode& geode) {
 }
 
 void OSGParseVisitor::apply(osg::PagedLOD& lod) {
+    // PagedLOD is also a StateSet owner.  Its texture state is inherited by
+    // the loaded child geometry, so bypassing it loses the LOD's material.
+    pushStateSet(lod.getStateSet());
     traverse(lod);
+    popStateSet();
 }
 
 void OSGParseVisitor::pushStateSet(const osg::StateSet* ss) {
@@ -139,8 +143,6 @@ const osg::StateSet* OSGParseVisitor::effectiveStateSet(const osg::StateSet* loc
 std::optional<CesiumMaterial> OSGParseVisitor::createMaterial(const osg::StateSet* ss) {
     if (!ss) return std::nullopt;
     CesiumMaterial mat;
-
-    // Fixed: Use const dynamic_cast to match OSG API
     const osg::StateAttribute* attr = ss->getTextureAttribute(0, osg::StateAttribute::TEXTURE);
     const osg::Texture2D* tex2d = dynamic_cast<const osg::Texture2D*>(attr);
 
@@ -148,9 +150,14 @@ std::optional<CesiumMaterial> OSGParseVisitor::createMaterial(const osg::StateSe
         CesiumTexture ct;
         std::string textureError;
         if (!ct.importFromOSGImage(tex2d->getImage(), &textureError)) {
+            if (textureError == "OSG image decoded to an all-zero RGB payload") {
+                return mat;
+            }
             if (mTextureImportError.empty()) mTextureImportError = textureError;
             return std::nullopt;
         }
+        ct.wrapS = static_cast<int>(tex2d->getWrap(osg::Texture::WRAP_S));
+        ct.wrapT = static_cast<int>(tex2d->getWrap(osg::Texture::WRAP_T));
         mat.baseColorTexture = ct;
     }
     return mat;
@@ -170,6 +177,9 @@ std::optional<CesiumMesh> OSGParseVisitor::createMesh(const osg::Drawable* draw,
 
     // Material
     auto mat = createMaterial(ss);
+    if (!mat && ss && ss->getTextureAttribute(0, osg::StateAttribute::TEXTURE)) {
+        return std::nullopt;
+    }
     if (mat) mesh.material = *mat;
 
     struct TriangleCollector {

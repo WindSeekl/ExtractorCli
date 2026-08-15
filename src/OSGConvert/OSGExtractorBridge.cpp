@@ -18,12 +18,13 @@ using json = nlohmann::json;
 
 namespace scially {
 
+void RegisterOsgbReader() {
+    osgDB::Registry::instance()->loadLibrary("osgdb_osg");
+    osgDB::Registry::instance()->addFileExtensionAlias("osgb", "osg");
+}
+
 namespace {
-    void registerOsgbReader() {
-        osgDB::Registry::instance()->loadLibrary("osgdb_osg");
-        osgDB::Registry::instance()->addFileExtensionAlias("osgb", "osg");
-    }
-    constexpr std::uint32_t EXTRACT_BINARY_VERSION = 1;
+    constexpr std::uint32_t EXTRACT_BINARY_VERSION = 2;
     constexpr char EXTRACT_BINARY_MAGIC[] = "OSGBPXY1";
 
     template<typename T>
@@ -82,6 +83,10 @@ namespace {
         if (width > std::numeric_limits<std::size_t>::max() / height / 3
             || texture->data.size() != width * height * 3) {
             if (errorMessage) *errorMessage = "Invalid " + std::string(role) + " payload in mesh " + std::to_string(meshIndex);
+            return false;
+        }
+        if (!texture->alpha.empty() && texture->alpha.size() != width * height) {
+            if (errorMessage) *errorMessage = "Invalid " + std::string(role) + " alpha payload in mesh " + std::to_string(meshIndex);
             return false;
         }
         return true;
@@ -225,7 +230,10 @@ namespace {
         return writeString(output, texture->name)
             && writeValue(output, texture->width)
             && writeValue(output, texture->height)
-            && writeVector(output, texture->data);
+            && writeValue(output, texture->wrapS)
+            && writeValue(output, texture->wrapT)
+            && writeVector(output, texture->data)
+            && writeVector(output, texture->alpha);
     }
 
     bool readTexture(std::ifstream& input, std::optional<CesiumTexture>& texture) {
@@ -234,7 +242,9 @@ namespace {
         if (!present) { texture.reset(); return true; }
         CesiumTexture value;
         if (!readString(input, value.name) || !readValue(input, value.width)
-            || !readValue(input, value.height) || !readVector(input, value.data)) return false;
+            || !readValue(input, value.height) || !readValue(input, value.wrapS)
+            || !readValue(input, value.wrapT) || !readVector(input, value.data)
+            || !readVector(input, value.alpha)) return false;
         texture = std::move(value);
         return true;
     }
@@ -283,7 +293,7 @@ bool ExtractOSGB(
     OSGExtractResult& result,
     std::string* errorMessage
 ) {
-    registerOsgbReader();
+    RegisterOsgbReader();
     osg::ref_ptr<osg::Node> root = osgDB::readNodeFile(osgbPath);
     if (!root) {
         if (errorMessage) {
@@ -320,7 +330,7 @@ bool ExtractOSGBs(
         return false;
     }
     osg::ref_ptr<osg::Group> group = new osg::Group();
-    registerOsgbReader();
+    RegisterOsgbReader();
     for (const auto& path : osgbPaths) {
         osg::ref_ptr<osg::Node> node = osgDB::readNodeFile(path);
         if (!node) {
@@ -361,15 +371,23 @@ bool ExtractOSGBsAsFullAndProxy(
         if (errorMessage) *errorMessage = "No OSGB inputs were provided";
         return false;
     }
-    registerOsgbReader();
+    RegisterOsgbReader();
     osg::ref_ptr<osg::Group> group = new osg::Group();
+    std::size_t unreadableInputs = 0;
     for (const auto& path : osgbPaths) {
         osg::ref_ptr<osg::Node> node = osgDB::readNodeFile(path);
         if (!node) {
-            if (errorMessage) *errorMessage = "Failed to read OSG node file: " + path;
-            return false;
+            // A malformed PagedLOD leaf must not discard every readable sibling
+            // (and therefore the complete 100 m source tile).  Keep the valid
+            // children as a degraded result; fail only when none can be read.
+            ++unreadableInputs;
+            continue;
         }
         group->addChild(node);
+    }
+    if (group->getNumChildren() == 0) {
+        if (errorMessage) *errorMessage = "Failed to read all OSG node files (" + std::to_string(unreadableInputs) + ")";
+        return false;
     }
     osg::Vec3d tileCenter(0.0, 0.0, 0.0);
     struct IdentityTransform final : public SpatialTransform {
@@ -503,7 +521,9 @@ bool MergeExtractBinaries(const std::vector<std::string>& inputPaths, const std:
                         static_cast<int>(std::round(texture->width * textureScale))));
                 const int height = std::min(texture->height, std::max(MIN_PROXY_TEXTURE_EDGE,
                         static_cast<int>(std::round(texture->height * textureScale))));
-                std::vector<unsigned char> scaled(static_cast<size_t>(width * height * 3));
+                    std::vector<unsigned char> scaled(static_cast<size_t>(width * height * 3));
+                    std::vector<unsigned char> scaledAlpha;
+                    if (!texture->alpha.empty()) scaledAlpha.resize(static_cast<size_t>(width * height));
                 for (int y = 0; y < height; ++y) for (int x = 0; x < width; ++x) {
                     // The 64px floor can make target dimensions equal to source dimensions.
                     // Sampling must therefore be derived from the actual dimensions, not the
@@ -514,8 +534,9 @@ bool MergeExtractBinaries(const std::vector<std::string>& inputPaths, const std:
                     const int sy = std::min(texture->height - 1, static_cast<int>(
                             (static_cast<long long>(y) * texture->height) / height));
                     for (int c = 0; c < 3; ++c) scaled[(y * width + x) * 3 + c] = texture->data[(sy * texture->width + sx) * 3 + c];
+                    if (!scaledAlpha.empty()) scaledAlpha[y * width + x] = texture->alpha[sy * texture->width + sx];
                 }
-                texture->width = width; texture->height = height; texture->data = std::move(scaled);
+                texture->width = width; texture->height = height; texture->data = std::move(scaled); texture->alpha = std::move(scaledAlpha);
             };
             scale(mesh.material.baseColorTexture); scale(mesh.material.normalTexture);
         }

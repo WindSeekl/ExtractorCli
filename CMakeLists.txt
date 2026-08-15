@@ -46,6 +46,16 @@ set_target_properties(osg::osgUtil PROPERTIES
     IMPORTED_LOCATION "${VCPKG_LIB}/osgUtil.lib"
     INTERFACE_INCLUDE_DIRECTORIES "${VCPKG_INC}")
 
+add_library(osg::osgGA UNKNOWN IMPORTED)
+set_target_properties(osg::osgGA PROPERTIES
+    IMPORTED_LOCATION "${VCPKG_LIB}/osgGA.lib"
+    INTERFACE_INCLUDE_DIRECTORIES "${VCPKG_INC}")
+
+add_library(osg::osgViewer UNKNOWN IMPORTED)
+set_target_properties(osg::osgViewer PROPERTIES
+    IMPORTED_LOCATION "${VCPKG_LIB}/osgViewer.lib"
+    INTERFACE_INCLUDE_DIRECTORIES "${VCPKG_INC}")
+
 add_library(OpenThreads::OpenThreads UNKNOWN IMPORTED)
 set_target_properties(OpenThreads::OpenThreads PROPERTIES
     IMPORTED_LOCATION "${VCPKG_LIB}/OpenThreads.lib"

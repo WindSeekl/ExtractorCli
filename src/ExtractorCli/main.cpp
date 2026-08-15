@@ -84,7 +84,8 @@ std::vector<std::string> requestPaths(const json& value) {
 
 void scaleTexture(CesiumTexture& texture, double scale) {
     if (scale >= 1.0 || scale <= 0.0 || texture.width <= 0 || texture.height <= 0
-        || texture.data.size() != static_cast<size_t>(texture.width * texture.height * 3)) return;
+        || texture.data.size() != static_cast<size_t>(texture.width * texture.height * 3)
+        || (!texture.alpha.empty() && texture.alpha.size() != static_cast<size_t>(texture.width * texture.height))) return;
     // Parent proxy construction is iterative. Without a floor, a valid 2K
     // source texture can be reduced to 1x1 after a few pyramid levels, which
     // makes the top-level atlas effectively black. Preserve a small but real
@@ -95,6 +96,8 @@ void scaleTexture(CesiumTexture& texture, double scale) {
     const int height = std::min(texture.height, std::max(MIN_PROXY_TEXTURE_EDGE,
             static_cast<int>(std::round(texture.height * scale))));
     std::vector<unsigned char> pixels(static_cast<size_t>(width * height * 3));
+    std::vector<unsigned char> alpha;
+    if (!texture.alpha.empty()) alpha.resize(static_cast<size_t>(width * height));
     for (int y = 0; y < height; ++y) for (int x = 0; x < width; ++x) {
         // Use the actual target dimensions. The 64px floor can make a requested
         // reduction a no-op, in which case x / scale would incorrectly skip pixels.
@@ -104,8 +107,9 @@ void scaleTexture(CesiumTexture& texture, double scale) {
                 (static_cast<long long>(y) * texture.height) / height));
         for (int channel = 0; channel < 3; ++channel)
             pixels[(y * width + x) * 3 + channel] = texture.data[(sourceY * texture.width + sourceX) * 3 + channel];
+        if (!alpha.empty()) alpha[y * width + x] = texture.alpha[sourceY * texture.width + sourceX];
     }
-    texture.width = width; texture.height = height; texture.data = std::move(pixels);
+    texture.width = width; texture.height = height; texture.data = std::move(pixels); texture.alpha = std::move(alpha);
 }
 
 void scaleProxyTextures(OSGExtractResult& result, double scale) {
@@ -151,8 +155,11 @@ bool writeGroup(const json& request, json& response, std::string& errorMessage) 
         && originValue[0].is_number() && originValue[1].is_number() && originValue[2].is_number()) {
         localOrigin.set(originValue[0].get<double>(), originValue[1].get<double>(), originValue[2].get<double>());
     }
-    OSGExtractResult b3dmFullResult = fullResult;
-    for (auto& mesh : b3dmFullResult.meshes) {
+    // B3DM is the published detail representation.  It must use the already
+    // scaled proxy texture profile, while fullResult remains the lossless
+    // transient used for metadata and proxy-binary generation.
+    OSGExtractResult b3dmProxyResult = proxyResult;
+    for (auto& mesh : b3dmProxyResult.meshes) {
         for (auto& vertex : mesh.vertex) {
             vertex -= osg::Vec3f(static_cast<float>(localOrigin.x()),
                                  static_cast<float>(localOrigin.y()),
@@ -160,10 +167,33 @@ bool writeGroup(const json& request, json& response, std::string& errorMessage) 
         }
     }
     OSGExtractMetadata fullMetadata, proxyMetadata;
-    const auto finishedAt = std::chrono::steady_clock::now();
     if (!WriteExtractBinary(fullResult, fullOutput, &fullMetadata, &errorMessage)
-        || !WriteExtractB3dm(b3dmFullResult, fullB3dmOutput, nullptr, &errorMessage)
-        || !WriteExtractBinary(proxyResult, proxyOutput, &proxyMetadata, &errorMessage)) return false;
+        ) return false;
+    if (!WriteExtractBinary(proxyResult, proxyOutput, &proxyMetadata, &errorMessage)) return false;
+    // A source group can decode but still collapse to an empty/invalid proxy.
+    // FullProxyRunner deliberately skips those groups.  Do that validation
+    // before B3DM serialization: some empty proxy meshes cannot produce a
+    // valid GLB padding layout, and treating that expected skip as a tile-wide
+    // B3DM error aborts the entire Tile.
+    const auto& proxyBox = proxyMetadata.boundingBox;
+    const bool proxyValid = proxyMetadata.triangleCount != 0
+        && std::isfinite(proxyBox.xMin()) && std::isfinite(proxyBox.yMin()) && std::isfinite(proxyBox.zMin())
+        && std::isfinite(proxyBox.xMax()) && std::isfinite(proxyBox.yMax()) && std::isfinite(proxyBox.zMax())
+        && proxyBox.xMin() <= proxyBox.xMax() && proxyBox.yMin() <= proxyBox.yMax() && proxyBox.zMin() <= proxyBox.zMax();
+    if (!proxyValid) {
+        response["skipB3dm"] = true;
+        response["full"] = metadataJson(fullMetadata);
+        response["full"]["meshCount"] = fullResult.meshes.size();
+        response["proxyMesh"] = proxy.value("output", "");
+        response["sourceDecodeMs"] = std::chrono::duration_cast<std::chrono::milliseconds>(decodedAt - decodeStarted).count();
+        response["writeMs"] = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - decodedAt).count();
+        return true;
+    }
+    if (!WriteExtractB3dm(b3dmProxyResult, fullB3dmOutput, nullptr, &errorMessage)
+        ) return false;
+    const auto finishedAt = std::chrono::steady_clock::now();
+    response["full"] = metadataJson(fullMetadata);
+    response["full"]["meshCount"] = fullResult.meshes.size();
     response["proxyMesh"] = proxy.value("output", "");
     response["sourceDecodeMs"] = std::chrono::duration_cast<std::chrono::milliseconds>(decodedAt - decodeStarted).count();
     response["writeMs"] = std::chrono::duration_cast<std::chrono::milliseconds>(finishedAt - decodedAt).count();
@@ -253,6 +283,7 @@ int runWorker() {
     return 0;
 }
 
+#ifndef EXTRACTOR_PROTOCOL_LIBRARY
 int main(int argc, char *argv[]) {
     std::string inputPath;
     std::string outputPath;
@@ -323,5 +354,4 @@ int main(int argc, char *argv[]) {
 
     return 0;
 }
-
-
+#endif

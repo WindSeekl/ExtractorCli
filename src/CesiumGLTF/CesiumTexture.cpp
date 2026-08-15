@@ -48,6 +48,9 @@ bool CesiumTexture::importFromOSGImage(const osg::Image* image, std::string* err
 
     const unsigned char* pixels = image->data();
     data.resize(static_cast<std::size_t>(width) * height * 3);
+    const bool sourceHasAlpha = order == ChannelOrder::RGBA || order == ChannelOrder::BGRA
+        || order == ChannelOrder::LUMINANCE_ALPHA;
+    if (sourceHasAlpha) alpha.resize(static_cast<std::size_t>(width) * height);
     for (int row = 0; row < height; ++row) {
         const unsigned char* source = pixels + rowStep * row;
         for (int column = 0; column < width; ++column) {
@@ -73,28 +76,72 @@ bool CesiumTexture::importFromOSGImage(const osg::Image* image, std::string* err
                 data[targetOffset + 2] = source[sourceOffset];
                 break;
             }
+            if (sourceHasAlpha) {
+                alpha[static_cast<std::size_t>(row) * width + column] =
+                    source[sourceOffset + (order == ChannelOrder::LUMINANCE_ALPHA ? 1 : 3)];
+            }
         }
     }
 
-    if (std::all_of(data.begin(), data.end(), [](unsigned char value) { return value == 0; })) {
+    // Do not add an alpha channel to PNGs whose source is fully opaque.
+    if (sourceHasAlpha && std::all_of(alpha.begin(), alpha.end(), [](unsigned char value) { return value == 255; })) {
+        alpha.clear();
+    }
+
+    const bool allBlack = std::all_of(data.begin(), data.end(), [](unsigned char value) { return value == 0; });
+    if (allBlack) {
         return fail("OSG image decoded to an all-zero RGB payload");
+    }
+
+    auto blackAt = [this](std::size_t index) {
+        const std::size_t offset = index * 3;
+        return data[offset] == 0 && data[offset + 1] == 0 && data[offset + 2] == 0;
+    };
+    auto copyPixel = [this](std::size_t target, std::size_t source) {
+        std::memcpy(data.data() + target * 3, data.data() + source * 3, 3);
+    };
+    for (int row = 0; row < height; ++row) {
+        for (int column = 0; column < width; ++column) {
+            const std::size_t index = static_cast<std::size_t>(row) * width + column;
+            if (!blackAt(index)) continue;
+            if (column > 0 && !blackAt(index - 1)) copyPixel(index, index - 1);
+            else if (row > 0 && !blackAt(index - width)) copyPixel(index, index - width);
+        }
+    }
+    for (int row = height - 1; row >= 0; --row) {
+        for (int column = width - 1; column >= 0; --column) {
+            const std::size_t index = static_cast<std::size_t>(row) * width + column;
+            if (!blackAt(index)) continue;
+            if (column + 1 < width && !blackAt(index + 1)) copyPixel(index, index + 1);
+            else if (row + 1 < height && !blackAt(index + width)) copyPixel(index, index + width);
+        }
     }
     return true;
 }
 
 bool CesiumTexture::toGltfImage(tinygltf::Image& image) const {
     if (width <= 0 || height <= 0 || data.size() != static_cast<std::size_t>(width) * height * 3) return false;
+    if (!alpha.empty() && alpha.size() != static_cast<std::size_t>(width) * height) return false;
     image.image.clear();
     // Full leaves must preserve every decoded source texel. JPEG quality 90
     // keeps the image dimensions but still introduces visible near-field loss.
     // Proxies are downscaled in their own pipeline; this native Full writer is
     // intentionally lossless.
     const std::size_t rowBytes = static_cast<std::size_t>(width) * 3;
-    std::vector<unsigned char> topDown(data.size());
+    const int components = hasAlphaMask() ? 4 : 3;
+    std::vector<unsigned char> topDown(static_cast<std::size_t>(width) * height * components);
     for (int row = 0; row < height; ++row) {
-        std::memcpy(topDown.data() + static_cast<std::size_t>(row) * rowBytes,
-                    data.data() + static_cast<std::size_t>(height - 1 - row) * rowBytes,
-                    rowBytes);
+        // OSG decoded this dataset as BOTTOM_LEFT and its UVs are authored in
+        // that convention.  PNG bytes must retain that row order for glTF;
+        // reversing it sends valid V coordinates into the black no-data half.
+        const auto* source = data.data() + static_cast<std::size_t>(row) * rowBytes;
+        auto* target = topDown.data() + static_cast<std::size_t>(row) * width * components;
+        for (int column = 0; column < width; ++column) {
+            const auto* rgb = source + column * 3;
+            auto* targetRgb = target + column * components;
+            targetRgb[0] = rgb[0]; targetRgb[1] = rgb[1]; targetRgb[2] = rgb[2];
+            if (components == 4) targetRgb[3] = alpha[static_cast<std::size_t>(row) * width + column];
+        }
     }
     const int written = stbi_write_png_to_func(
         [](void* context, void* bytes, int size) {
@@ -102,7 +149,7 @@ bool CesiumTexture::toGltfImage(tinygltf::Image& image) const {
             const auto* first = static_cast<unsigned char*>(bytes);
             target.image.insert(target.image.end(), first, first + size);
         },
-        &image, width, height, 3, topDown.data(), width * 3);
+        &image, width, height, components, topDown.data(), width * components);
     if (written <= 0) return false;
     image.mimeType = "image/png";
     return true;

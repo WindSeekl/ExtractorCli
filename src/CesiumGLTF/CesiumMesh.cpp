@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <sstream>
 #include <unordered_set>
 
@@ -31,7 +32,9 @@ public:
         model_.meshes.push_back(mesh_);
 
         tinygltf::Node node;
-        node.matrix = {1, 0, 0, 0, 0, 0, -1, 0, 0, 1, 0, 0, 0, 0, 0, 1};
+        // The root tileset consumes the decoded OSGB ENU basis directly:
+        // (east, north, up). Do not rotate here, or northing becomes height.
+        node.matrix = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
         node.mesh = static_cast<int>(model_.meshes.size() - 1);
         model_.nodes.push_back(node);
         tinygltf::Scene scene;
@@ -57,8 +60,14 @@ private:
         image.bufferView = static_cast<int>(model_.bufferViews.size() - 1);
         model_.images.push_back(image);
         tinygltf::Sampler sampler;
-        sampler.wrapS = TINYGLTF_TEXTURE_WRAP_REPEAT;
-        sampler.wrapT = TINYGLTF_TEXTURE_WRAP_REPEAT;
+        const auto toGltfWrap = [](int value) {
+            return value == TINYGLTF_TEXTURE_WRAP_CLAMP_TO_EDGE
+                || value == TINYGLTF_TEXTURE_WRAP_MIRRORED_REPEAT
+                || value == TINYGLTF_TEXTURE_WRAP_REPEAT
+                ? value : TINYGLTF_TEXTURE_WRAP_CLAMP_TO_EDGE;
+        };
+        sampler.wrapS = toGltfWrap(texture->wrapS);
+        sampler.wrapT = toGltfWrap(texture->wrapT);
         sampler.magFilter = TINYGLTF_TEXTURE_FILTER_LINEAR;
         sampler.minFilter = TINYGLTF_TEXTURE_FILTER_LINEAR;
         model_.samplers.push_back(sampler);
@@ -75,6 +84,10 @@ private:
         pbr.baseColorFactor = {source.baseColorFactor.r(), source.baseColorFactor.g(),
                                source.baseColorFactor.b(), source.baseColorFactor.a()};
         if (baseTexture_ >= 0) pbr.baseColorTexture.index = baseTexture_;
+        if (source.baseColorTexture && source.baseColorTexture->hasAlphaMask()) {
+            material.alphaMode = "MASK";
+            material.alphaCutoff = source.alphaCutoff;
+        }
         pbr.metallicFactor = source.metallicFactor;
         pbr.roughnessFactor = source.roughnessFactor;
         if (normalTexture_ >= 0) material.normalTexture.index = normalTexture_;
@@ -154,6 +167,45 @@ void appendUint32(std::vector<std::uint8_t>& target, std::uint32_t value) {
     for (int byte = 0; byte < 4; ++byte) target.push_back(static_cast<std::uint8_t>((value >> (byte * 8)) & 0xff));
 }
 
+std::uint32_t readUint32(const std::vector<std::uint8_t>& source, std::size_t offset) {
+    if (offset + 4 > source.size()) return 0;
+    return static_cast<std::uint32_t>(source[offset])
+        | (static_cast<std::uint32_t>(source[offset + 1]) << 8)
+        | (static_cast<std::uint32_t>(source[offset + 2]) << 16)
+        | (static_cast<std::uint32_t>(source[offset + 3]) << 24);
+}
+
+void writeUint32(std::vector<std::uint8_t>& target, std::size_t offset, std::uint32_t value) {
+    for (int byte = 0; byte < 4; ++byte) target[offset + byte] = static_cast<std::uint8_t>((value >> (byte * 8)) & 0xff);
+}
+
+// B3DM's header plus its feature table is 4 (mod 8) here.  Make the embedded
+// GLB 4 (mod 8) as well, so the complete tile is eight-byte aligned.  The
+// padding belongs to the final BIN chunk and both GLB lengths are updated;
+// this avoids the old manual "append bytes after GLB" repair.
+bool alignGlbForB3dm(std::vector<std::uint8_t>& glb) {
+    if (glb.size() < 20 || std::memcmp(glb.data(), "glTF", 4) != 0
+            || readUint32(glb, 8) != glb.size()) return false;
+    std::size_t offset = 12;
+    std::size_t finalChunk = 0;
+    while (offset + 8 <= glb.size()) {
+        const std::uint32_t length = readUint32(glb, offset);
+        if (length > glb.size() - offset - 8 || length % 4 != 0) return false;
+        finalChunk = offset;
+        offset += 8 + length;
+    }
+    if (offset != glb.size() || finalChunk == 0 || std::memcmp(glb.data() + finalChunk + 4, "BIN\0", 4) != 0) return false;
+    const std::size_t padding = (4 + 8 - glb.size() % 8) % 8;
+    if (padding == 0) return true;
+    const std::uint32_t chunkLength = readUint32(glb, finalChunk);
+    if (chunkLength > std::numeric_limits<std::uint32_t>::max() - padding
+            || glb.size() > std::numeric_limits<std::uint32_t>::max() - padding) return false;
+    glb.insert(glb.end(), padding, 0);
+    writeUint32(glb, finalChunk, chunkLength + static_cast<std::uint32_t>(padding));
+    writeUint32(glb, 8, static_cast<std::uint32_t>(glb.size()));
+    return glb.size() % 8 == 4;
+}
+
 } // namespace
 
 std::vector<std::uint8_t> CesiumMesh::toB3dmWithNoPack(const std::vector<CesiumMesh>& meshes,
@@ -162,6 +214,7 @@ std::vector<std::uint8_t> CesiumMesh::toB3dmWithNoPack(const std::vector<CesiumM
     for (const auto& mesh : meshes) writer.add(mesh);
     std::vector<std::uint8_t> glb;
     if (!writer.write(glb)) return {};
+    if (!alignGlbForB3dm(glb)) return {};
     std::string featureTable = "{\"BATCH_LENGTH\":0";
     if (center != osg::Vec3d()) {
         featureTable += ",\"RTC_CENTER\":[" + std::to_string(center.x()) + "," + std::to_string(center.y()) + "," + std::to_string(center.z()) + "]";

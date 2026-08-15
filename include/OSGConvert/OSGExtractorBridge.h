@@ -7,6 +7,11 @@
 
 namespace scially {
 
+// Registers the native OSG binary reader used by both extraction and the raw
+// OSGB inspection viewer. Keeping this in one place prevents the viewer from
+// accidentally using a different plugin/extension mapping than the converter.
+void RegisterOsgbReader();
+
 struct OSGExtractorOptions {
     bool includeTextureData = true;
 };
