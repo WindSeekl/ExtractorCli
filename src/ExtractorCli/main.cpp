@@ -204,6 +204,7 @@ bool mergeProxy(const json& request, json& response, std::string& errorMessage) 
     const auto children = requestPaths(request.value("children", json::array()));
     const auto output = request.value("output", json::object());
     const std::string proxyOutput = utf8ToLocalPath(output.value("proxy", ""));
+    const std::string b3dmOutput = utf8ToLocalPath(output.value("b3dm", ""));
     const std::size_t targetTriangles = request.value("targetTriangles", 0ULL);
     const double textureScale = request.value("textureScale", 1.0);
     if (children.empty() || proxyOutput.empty()) {
@@ -215,6 +216,24 @@ bool mergeProxy(const json& request, json& response, std::string& errorMessage) 
     const auto startedAt = std::chrono::steady_clock::now();
     OSGExtractMetadata metadata;
     if (!MergeExtractBinaries(children, proxyOutput, targetTriangles, textureScale, &metadata, &errorMessage)) return false;
+    if (!b3dmOutput.empty()) {
+        const auto b3dmParent = std::filesystem::path(b3dmOutput).parent_path();
+        if (!b3dmParent.empty()) std::filesystem::create_directories(b3dmParent);
+        OSGExtractResult b3dmResult;
+        if (!ReadExtractBinary(proxyOutput, b3dmResult, nullptr, &errorMessage)) return false;
+        osg::Vec3d localOrigin(0.0, 0.0, 0.0);
+        const auto originValue = request.value("localOrigin", json::array());
+        if (originValue.is_array() && originValue.size() >= 3
+            && originValue[0].is_number() && originValue[1].is_number() && originValue[2].is_number()) {
+            localOrigin.set(originValue[0].get<double>(), originValue[1].get<double>(), originValue[2].get<double>());
+        }
+        const osg::Vec3f shift(static_cast<float>(localOrigin.x()),
+                               static_cast<float>(localOrigin.y()),
+                               static_cast<float>(localOrigin.z()));
+        for (auto& mesh : b3dmResult.meshes) for (auto& vertex : mesh.vertex) vertex -= shift;
+        if (!WriteExtractB3dm(b3dmResult, b3dmOutput, nullptr, &errorMessage)) return false;
+        response["b3dm"] = output.value("b3dm", "");
+    }
     response["proxy"] = metadataJson(metadata);
     response["proxyMesh"] = output.value("proxy", "");
     response["proxyMergeMs"] = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - startedAt).count();

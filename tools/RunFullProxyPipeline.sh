@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # One-shot production entry point:
-#   OSGB -> per-tile coarse/detail B3DM -> global overview/tree/three-level tileset.
+#   OSGB -> per-tile coarse/detail B3DM -> real-model top pyramid.
 #
 # Publication deliberately happens once, after every source root has completed.
 # It is never invoked from FullProxyRunner's per-tile loop.
@@ -69,12 +69,8 @@ done
   echo "jobs, threads and timeout values must be positive integers; min-free-gb must be non-negative" >&2; exit 64;
 }
 [[ "$MODE" == "isolated" || "$MODE" == "batch" ]] || { echo "mode must be isolated or batch" >&2; exit 64; }
-if (( ! PUBLISH_ONLY )); then
-  [[ -f "$RUNNER" ]] || { echo "Runner not found: $RUNNER" >&2; exit 66; }
-  [[ "$RUNTIME" == "none" ]] || command -v "$RUNTIME" >/dev/null || { echo "Runtime not found: $RUNTIME" >&2; exit 69; }
-fi
-command -v python3 >/dev/null || { echo "python3 is required for final publication" >&2; exit 69; }
-python3 -c 'import numpy; from PIL import Image' || { echo "numpy and Pillow are required for final publication" >&2; exit 69; }
+[[ -f "$RUNNER" ]] || { echo "Runner not found: $RUNNER" >&2; exit 66; }
+[[ "$RUNTIME" == "none" ]] || command -v "$RUNTIME" >/dev/null || { echo "Runtime not found: $RUNTIME" >&2; exit 69; }
 
 mkdir -p "$OUTPUT"
 LOG_DIR="${LOG_DIR:-$OUTPUT/logs/full-proxy-pipeline}"
@@ -178,8 +174,14 @@ COMPLETED=$(find "$OUTPUT/Tiles" -mindepth 2 -maxdepth 2 -name content-report.js
   exit 1
 }
 
-publish_args=(--output "$OUTPUT" --overview-builder "$SCRIPT_DIR/BuildRealOverview.py" --expected-tiles "$EXPECTED")
-[[ -n "$PROFILE" ]] && publish_args+=(--profile "$PROFILE")
-log "publication-start completed_tiles=$COMPLETED failed_tiles=$((EXPECTED - COMPLETED)) expected_tiles=$EXPECTED"
-python3 "$SCRIPT_DIR/PublishGlobalTileset.py" "${publish_args[@]}" | tee -a "$LOG_FILE"
+top_args=(--input "$INPUT" --output "$OUTPUT" --build-top-pyramid)
+[[ -n "$PROFILE" ]] && top_args+=(--profile "$PROFILE")
+log "model-pyramid-start completed_tiles=$COMPLETED failed_tiles=$((EXPECTED - COMPLETED)) expected_tiles=$EXPECTED"
+if [[ "$RUNTIME" == "none" ]]; then
+  "$RUNNER" "${top_args[@]}" 2>&1 | tee -a "$LOG_FILE"
+elif [[ -n "$WINE_PREFIX" ]]; then
+  WINEPREFIX="$WINE_PREFIX" WINEDEBUG=-all "$RUNTIME" "$RUNNER" "${top_args[@]}" 2>&1 | tee -a "$LOG_FILE"
+else
+  WINEDEBUG=-all "$RUNTIME" "$RUNNER" "${top_args[@]}" 2>&1 | tee -a "$LOG_FILE"
+fi
 log "pipeline-complete entry=$OUTPUT/tileset.json"

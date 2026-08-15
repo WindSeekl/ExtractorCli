@@ -15,15 +15,25 @@
 #include <iostream>
 #include <mutex>
 #include <limits>
+#include <map>
 #include <regex>
 #include <set>
 #include <sstream>
 #include <thread>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 using json = nlohmann::json;
 
 // Implemented by ExtractorCli's protocol module (main.cpp compiled without its CLI main).
 bool writeGroup(const json& request, json& response, std::string& errorMessage);
+bool mergeProxy(const json& request, json& response, std::string& errorMessage);
+int runWorker();
 using namespace scially;
 namespace fs = std::filesystem;
 
@@ -261,6 +271,420 @@ bool isCurrentTileOutput(const fs::path& tileset, const fs::path& report, const 
     }
 }
 
+struct TopNode {
+    std::int64_t x = 0;
+    std::int64_t y = 0;
+    osg::BoundingBoxd bounds;
+    std::vector<fs::path> proxies;
+    json tree;
+};
+
+bool readJsonFile(const fs::path& path, json& value) {
+    try {
+        std::ifstream input(path);
+        if (!input) return false;
+        value = json::parse(input);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+json localBoxJson(const osg::BoundingBoxd& box) {
+    return {(box.xMin() + box.xMax()) / 2.0, (box.yMin() + box.yMax()) / 2.0,
+            (box.zMin() + box.zMax()) / 2.0, (box.xMax() - box.xMin()) / 2.0, 0.0, 0.0,
+            0.0, (box.yMax() - box.yMin()) / 2.0, 0.0, 0.0, 0.0,
+            std::max((box.zMax() - box.zMin()) / 2.0, 1.0)};
+}
+
+bool boxFromJson(const json& value, osg::BoundingBoxd& box) {
+    if (!value.is_array() || value.size() != 12) return false;
+    try {
+        const double cx = value[0].get<double>(), cy = value[1].get<double>(), cz = value[2].get<double>();
+        const double hx = std::abs(value[3].get<double>()), hy = std::abs(value[7].get<double>()), hz = std::abs(value[11].get<double>());
+        box.set(cx - hx, cy - hy, cz - hz, cx + hx, cy + hy, cz + hz);
+        return box.valid();
+    } catch (...) {
+        return false;
+    }
+}
+
+bool isExternalTilesetUri(const std::string& uri) {
+    return fs::path(uri).extension() == ".json";
+}
+
+int topTreeHeight(const json& node) {
+    int height = 0;
+    if (node.contains("children") && node["children"].is_array()) {
+        for (const auto& child : node["children"]) height = std::max(height, 1 + topTreeHeight(child));
+    }
+    return height;
+}
+
+void applyTopErrors(json& node, double externalError, double rootError, int maximumHeight) {
+    const std::string uri = node.value("content", json::object()).value("uri", "");
+    const bool externalTile = isExternalTilesetUri(uri);
+    const int height = topTreeHeight(node);
+    const double fraction = maximumHeight > 0
+        ? static_cast<double>(height) / static_cast<double>(maximumHeight) : 0.0;
+    const double error = externalTile ? externalError
+        : externalError + (rootError - externalError) * fraction;
+    node["geometricError"] = error;
+    node["refine"] = "REPLACE";
+    if (node.contains("children") && node["children"].is_array()) {
+        for (auto& child : node["children"]) {
+            applyTopErrors(child, externalError, rootError, maximumHeight);
+        }
+    }
+}
+
+bool replaceFileAtomically(const fs::path& staged, const fs::path& target, std::string& error) {
+#ifdef _WIN32
+    if (!MoveFileExW(staged.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        error = "Atomic file replacement failed (Win32 " + std::to_string(GetLastError()) + "): " + toUtf8Path(target);
+        return false;
+    }
+#else
+    std::error_code renameError;
+    fs::rename(staged, target, renameError);
+    if (renameError) {
+        error = "Atomic file replacement failed: " + toUtf8Path(target) + ": " + renameError.message();
+        return false;
+    }
+#endif
+    return true;
+}
+
+bool validateProxy(const fs::path& path, std::string& error) {
+    if (!fs::is_regular_file(path) || fs::file_size(path) == 0) {
+        error = "Proxy is missing or empty: " + toUtf8Path(path);
+        return false;
+    }
+    OSGExtractResult result;
+    OSGExtractMetadata metadata;
+    if (!ReadExtractBinary(toUtf8Path(path), result, &metadata, &error)) return false;
+    if (metadata.triangleCount <= 2 || !hasValidBoundingBox(metadata)) {
+        error = "Proxy has no usable model geometry: " + toUtf8Path(path);
+        return false;
+    }
+    return true;
+}
+
+bool stageExternalNode(json& node, const fs::path& sourceDirectory,
+                       const std::string& uriPrefix, std::string& error) {
+    node["refine"] = "REPLACE";
+    if (node.contains("content") && node["content"].is_object()) {
+        std::string uri = node["content"].value("uri", "");
+        if (uri.empty() || uri.find("://") != std::string::npos || fs::path(uri).is_absolute()
+                || uri.find("..") != std::string::npos) {
+            error = "Unsafe external Tile content URI: " + uri;
+            return false;
+        }
+        if (!fs::is_regular_file(sourceDirectory / fs::path(uri))) {
+            error = "External Tile content is missing: " + toUtf8Path(sourceDirectory / fs::path(uri));
+            return false;
+        }
+        node["content"]["uri"] = uriPrefix + fs::path(uri).generic_string();
+    }
+    if (node.contains("children") && node["children"].is_array()) {
+        for (auto& child : node["children"]) {
+            if (!stageExternalNode(child, sourceDirectory, uriPrefix, error)) return false;
+        }
+    }
+    return true;
+}
+
+// The coarse parent model is allowed to cover less vertical range than its
+// detailed groups.  A Tile bounding volume must nevertheless cover every
+// descendant, otherwise Cesium can cull valid detail geometry before it has a
+// chance to refine.  Expand, never shrink, the authored volumes while staging
+// the immutable external tileset.
+bool expandNodeBoundsToChildren(json& node, osg::BoundingBoxd& bounds, std::string& error) {
+    if (!boxFromJson(node.value("boundingVolume", json::object()).value("box", json::array()), bounds)) {
+        error = "Invalid external Tile bounding volume";
+        return false;
+    }
+    if (node.contains("children") && node["children"].is_array()) {
+        for (auto& child : node["children"]) {
+            osg::BoundingBoxd childBounds;
+            if (!expandNodeBoundsToChildren(child, childBounds, error)) return false;
+            bounds.expandBy(childBounds);
+        }
+    }
+    node["boundingVolume"]["box"] = localBoxJson(bounds);
+    return true;
+}
+
+bool validateTopTree(const json& node, const fs::path& output, std::string& error) {
+    const auto volume = node.value("boundingVolume", json::object()).value("box", json::array());
+    osg::BoundingBoxd parent;
+    if (!boxFromJson(volume, parent)) { error = "Invalid top-model bounding volume"; return false; }
+    const double parentError = node.value("geometricError", -1.0);
+    if (!std::isfinite(parentError) || parentError < 0.0 || node.value("refine", "") != "REPLACE") {
+        error = "Invalid top-model geometric error or refine mode"; return false;
+    }
+    const std::string uri = node.value("content", json::object()).value("uri", "");
+    if (!uri.empty()) {
+        const fs::path content = output / fs::path(uri);
+        if (!fs::is_regular_file(content) || fs::file_size(content) == 0) {
+            error = "Missing top-model content: " + uri; return false;
+        }
+        if (content.extension() == ".b3dm") {
+            std::ifstream input(content, std::ios::binary);
+            char magic[4]{}; std::uint32_t version = 0, byteLength = 0;
+            input.read(magic, 4); input.read(reinterpret_cast<char*>(&version), 4);
+            input.read(reinterpret_cast<char*>(&byteLength), 4);
+            if (!input || std::string(magic, 4) != "b3dm" || version != 1
+                    || byteLength != fs::file_size(content) || byteLength % 8 != 0) {
+                error = "Invalid top-model B3DM: " + uri; return false;
+            }
+        }
+    }
+    if (node.contains("children") && node["children"].is_array()) {
+        for (const auto& child : node["children"]) {
+            osg::BoundingBoxd childBox;
+            if (!boxFromJson(child.value("boundingVolume", json::object()).value("box", json::array()), childBox)
+                    || child.value("geometricError", -1.0) > parentError + 1e-9
+                    || childBox.xMin() < parent.xMin() - 1e-6 || childBox.yMin() < parent.yMin() - 1e-6
+                    || childBox.zMin() < parent.zMin() - 1e-6 || childBox.xMax() > parent.xMax() + 1e-6
+                    || childBox.yMax() > parent.yMax() + 1e-6 || childBox.zMax() > parent.zMax() + 1e-6) {
+                error = "Top-model parent does not contain child"; return false;
+            }
+            if (!validateTopTree(child, output, error)) return false;
+        }
+    }
+    return true;
+}
+
+bool buildTopModelPyramid(const fs::path& input, const fs::path& output, const fs::path& profilePath,
+                          std::size_t targetTriangles, double textureScale, std::string& error) {
+    json profile = {
+        {"transform", {-0.931010858005, -0.364991482472, 0, 0,
+                       0.186305031609, -0.475222068619, 0.859915356704, 0,
+                       -0.313861780844, 0.800590534056, 0.510436655526, 0,
+                       -2003601.5318628252, 5110735.101672168, 3236664.3740257598, 1}},
+        {"gltfUpAxis", "Z"}, {"rootGeometricError", 28.0}, {"externalGeometricError", 6.0}
+    };
+    if (!profilePath.empty()) {
+        json overrideProfile;
+        if (!readJsonFile(profilePath, overrideProfile) || !overrideProfile.is_object()) {
+            error = "Invalid model-pyramid profile: " + toUtf8Path(profilePath); return false;
+        }
+        profile.update(overrideProfile);
+    }
+    const auto transform = profile.value("transform", json::array());
+    if (!transform.is_array() || transform.size() != 16) { error = "Profile transform must contain 16 values"; return false; }
+    const double externalError = profile.value("externalGeometricError", 6.0);
+
+    const auto buildTicks = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    const std::string buildId = "build-" + std::to_string(buildTicks);
+    const fs::path topBuildDir = output / "TopModels" / buildId;
+    const fs::path externalBuildDir = topBuildDir / "External";
+    const fs::path nodeBuildDir = output / "Work" / "top" / "builds" / buildId;
+    fs::create_directories(externalBuildDir);
+    fs::create_directories(nodeBuildDir);
+
+    std::set<std::string> expectedTiles;
+    if (fs::is_directory(input / "Data")) {
+        for (const auto& entry : fs::directory_iterator(input / "Data")) {
+            if (!entry.is_directory()) continue;
+            const std::string name = entry.path().filename().string();
+            static const std::regex expectedPattern("^Tile_([+-][0-9]+)_([+-][0-9]+)$");
+            if (std::regex_match(name, expectedPattern)
+                    && fs::is_regular_file(entry.path() / (name + ".osgb"))) expectedTiles.insert(name);
+        }
+    }
+
+    std::vector<TopNode> nodes;
+    std::set<std::string> successfulTiles;
+    json failures = json::array();
+    std::size_t sourceTileCount = 0;
+    std::int64_t minimumX = std::numeric_limits<std::int64_t>::max();
+    std::int64_t minimumY = std::numeric_limits<std::int64_t>::max();
+    osg::Vec3d origin;
+    bool hasOrigin = false;
+    static const std::regex tilePattern("^Tile_([+-][0-9]+)_([+-][0-9]+)$");
+    const fs::path leavesDir = output / "Work" / "top" / "leaves";
+    const fs::path rehydrateDir = output / "Work" / "top" / "rehydrate";
+    fs::create_directories(leavesDir);
+    for (const auto& entry : fs::directory_iterator(output / "Tiles")) {
+        if (!entry.is_directory()) continue;
+        const std::string name = entry.path().filename().string();
+        std::smatch match;
+        if (!std::regex_match(name, match, tilePattern)) continue;
+        json report;
+        if (!readJsonFile(entry.path() / "content-report.json", report)
+                || !fs::is_regular_file(entry.path() / "tileset.json")
+                || !fs::is_regular_file(entry.path() / "parent.b3dm")) continue;
+        osg::BoundingBoxd bounds;
+        if (!boxFromJson(report.value("box", json::array()), bounds)) continue;
+        const auto savedOrigin = report.value("localOrigin", json::array());
+        if (!savedOrigin.is_array() || savedOrigin.size() != 3) continue;
+        osg::Vec3d tileOrigin(savedOrigin[0].get<double>(), savedOrigin[1].get<double>(), savedOrigin[2].get<double>());
+        if (!hasOrigin) { origin = tileOrigin; hasOrigin = true; }
+        else if ((origin - tileOrigin).length() > 1e-6) { error = "Successful tiles use different local origins"; return false; }
+        const std::int64_t gridX = std::stoll(match[1].str()), gridY = std::stoll(match[2].str());
+        minimumX = std::min(minimumX, gridX); minimumY = std::min(minimumY, gridY);
+        const fs::path leafProxy = leavesDir / (name + ".proxybin");
+        std::string proxyError;
+        if (!validateProxy(leafProxy, proxyError)) {
+            const fs::path source = input / "Data" / name / (name + ".osgb");
+            const fs::path temporary = rehydrateDir / name;
+            const fs::path stagedProxy = temporary / "parent.proxybin";
+            fs::create_directories(temporary);
+            json response;
+            std::string leafError;
+            const json request = {{"inputs", {toUtf8Path(source)}},
+                {"full", {{"output", toUtf8Path(temporary / "parent.fullbin")},
+                          {"b3dm", toUtf8Path(temporary / "parent.b3dm")},
+                          {"localOrigin", {origin.x(), origin.y(), origin.z()}}}},
+                {"proxy", {{"output", toUtf8Path(stagedProxy)}, {"simplifyRatio", 1.0},
+                           {"targetTriangles", 0}, {"textureScale", 1.0}}}};
+            if (!fs::is_regular_file(source) || !writeGroup(request, response, leafError)
+                    || !validateProxy(stagedProxy, leafError)
+                    || !replaceFileAtomically(stagedProxy, leafProxy, leafError)) {
+                fs::remove_all(temporary);
+                error = "Failed to build complete top proxy for " + name + ": "
+                    + (leafError.empty() ? "source root missing" : leafError);
+                return false;
+            }
+            fs::remove_all(temporary);
+        }
+
+        json external;
+        if (!readJsonFile(entry.path() / "tileset.json", external) || !external.contains("root")) {
+            error = "Invalid external tileset: " + toUtf8Path(entry.path() / "tileset.json");
+            return false;
+        }
+        external["geometricError"] = externalError;
+        external["root"]["geometricError"] = externalError;
+        external["asset"]["gltfUpAxis"] = profile.value("gltfUpAxis", "Z");
+        external["asset"]["tilesetVersion"] = "full-proxy-coarse-detail-v1";
+        const std::string externalPrefix = "../../../Tiles/" + name + "/";
+        if (!stageExternalNode(external["root"], entry.path(), externalPrefix, error)) return false;
+        if (!expandNodeBoundsToChildren(external["root"], bounds, error)) return false;
+        const fs::path stagedExternal = externalBuildDir / (name + ".json");
+        {
+            std::ofstream stream(stagedExternal);
+            stream << external.dump(2);
+            if (!stream) { error = "Failed to stage external tileset: " + toUtf8Path(stagedExternal); return false; }
+        }
+        std::vector<fs::path> proxies{leafProxy};
+        const std::string externalUri = "TopModels/" + buildId + "/External/" + name + ".json";
+        json tree = {{"boundingVolume", {{"box", localBoxJson(bounds)}}}, {"geometricError", 0.0},
+                     {"refine", "REPLACE"}, {"content", {{"uri", externalUri}}}};
+        nodes.push_back({gridX, gridY, bounds, std::move(proxies), std::move(tree)});
+        successfulTiles.insert(name);
+        ++sourceTileCount;
+    }
+    for (const auto& expected : expectedTiles) {
+        if (!successfulTiles.count(expected)) {
+            failures.push_back({{"tile", expected}, {"phase", "source-tile"}, {"message", "no successful Tile output"}});
+        }
+    }
+    if (nodes.empty()) { error = "No successful Tile outputs were found"; return false; }
+    for (auto& node : nodes) { node.x -= minimumX; node.y -= minimumY; }
+    std::size_t modelCount = 0;
+    int level = 0;
+    while (nodes.size() > 1) {
+        if (++level > 63) { error = "Model pyramid did not converge"; return false; }
+        std::map<std::pair<std::int64_t, std::int64_t>, std::vector<TopNode>> buckets;
+        for (auto& node : nodes) buckets[{node.x / 2, node.y / 2}].push_back(std::move(node));
+        std::vector<TopNode> next;
+        for (auto& [key, children] : buckets) {
+            if (children.size() == 1) {
+                children[0].x = key.first; children[0].y = key.second;
+                next.push_back(std::move(children[0]));
+                continue;
+            }
+            osg::BoundingBoxd bounds;
+            std::vector<fs::path> inputs;
+            json childTrees = json::array();
+            for (auto& child : children) {
+                bounds.expandBy(child.bounds);
+                inputs.insert(inputs.end(), child.proxies.begin(), child.proxies.end());
+                childTrees.push_back(std::move(child.tree));
+            }
+            const std::string stem = "L" + std::to_string(level) + "_" + std::to_string(key.first) + "_" + std::to_string(key.second);
+            const fs::path proxy = nodeBuildDir / (stem + ".proxybin");
+            const fs::path b3dm = topBuildDir / (stem + ".b3dm");
+            json tree = {{"boundingVolume", {{"box", localBoxJson(bounds)}}}, {"geometricError", 0.0},
+                         {"refine", "REPLACE"}, {"children", std::move(childTrees)}};
+            std::vector<fs::path> parentProxies = inputs;
+            if (!inputs.empty()) {
+                json response;
+                std::string mergeError;
+                json inputPaths = json::array();
+                for (const auto& path : inputs) inputPaths.push_back(toUtf8Path(path));
+                const json request = {{"children", std::move(inputPaths)},
+                    {"output", {{"proxy", toUtf8Path(proxy)}, {"b3dm", toUtf8Path(b3dm)}}},
+                    {"targetTriangles", targetTriangles}, {"textureScale", textureScale},
+                    {"localOrigin", {origin.x(), origin.y(), origin.z()}}};
+                if (mergeProxy(request, response, mergeError)
+                        && fs::is_regular_file(proxy) && fs::is_regular_file(b3dm)
+                        && response.value("proxy", json::object()).value("triangles", 0ULL) > 2) {
+                    tree["content"] = {{"uri", "TopModels/" + buildId + "/" + b3dm.filename().string()}};
+                    parentProxies = {proxy};
+                    ++modelCount;
+                } else {
+                    failures.push_back({{"level", level}, {"x", key.first}, {"y", key.second},
+                                        {"phase", "merge"}, {"message", mergeError.empty() ? "invalid model output" : mergeError}});
+                }
+            }
+            next.push_back({key.first, key.second, bounds, std::move(parentProxies), std::move(tree)});
+        }
+        nodes = std::move(next);
+    }
+    json root = std::move(nodes[0].tree);
+    osg::BoundingBoxd rootBounds;
+    if (!boxFromJson(root.value("boundingVolume", json::object()).value("box", json::array()), rootBounds)) {
+        error = "Invalid model-pyramid root bounds"; return false;
+    }
+    const double rootError = std::max({externalError, profile.value("rootGeometricError", 28.0),
+                                      (rootBounds._max - rootBounds._min).length() / 64.0});
+    applyTopErrors(root, externalError, rootError, topTreeHeight(root));
+    root["geometricError"] = rootError;
+    root["transform"] = transform;
+    const std::string rootContent = root.value("content", json::object()).value("uri", "");
+    if (sourceTileCount > 1 && (rootContent.rfind("TopModels/" + buildId + "/", 0) != 0
+            || fs::path(rootContent).extension() != ".b3dm")) {
+        error = "Top model does not completely cover every successful Tile";
+        return false;
+    }
+    std::string validationError;
+    if (!validateTopTree(root, output, validationError)) { error = validationError; return false; }
+    const json tileset = {{"asset", {{"version", "1.0"}, {"gltfUpAxis", profile.value("gltfUpAxis", "Z")},
+                                      {"tilesetVersion", "full-proxy-model-pyramid-v1"}}},
+                          {"geometricError", rootError}, {"root", root}};
+    const fs::path temporaryTileset = output / ("tileset.json.model-pyramid." + buildId + ".tmp");
+    std::ofstream(temporaryTileset) << tileset.dump(2);
+    if (!fs::is_regular_file(temporaryTileset) || fs::file_size(temporaryTileset) == 0) {
+        error = "Failed to write model-pyramid tileset"; return false;
+    }
+    const fs::path targetTileset = output / "tileset.json";
+    const fs::path backupTileset = output / "tileset.json.before-model-pyramid";
+    std::error_code fileError;
+    if (fs::is_regular_file(targetTileset)) {
+        fs::copy_file(targetTileset, backupTileset, fs::copy_options::overwrite_existing, fileError);
+        if (fileError) {
+            error = "Failed to back up current tileset before publication: " + fileError.message();
+            return false;
+        }
+    }
+    if (!replaceFileAtomically(temporaryTileset, targetTileset, error)) return false;
+    const json report = {{"sourceTiles", sourceTileCount}, {"modelCount", modelCount},
+                         {"expectedSourceTiles", expectedTiles.size()}, {"buildId", buildId},
+                         {"partial", !failures.empty()}, {"failures", failures},
+                         {"entry", toUtf8Path(targetTileset)}};
+    std::ofstream(output / "model-pyramid-report.json") << report.dump(2);
+    std::ofstream(output / "publication-validation.json") << json{{"valid", true}, {"modelCount", modelCount},
+        {"partial", !failures.empty()}, {"rootRefine", "REPLACE"}, {"usesOverview", false},
+        {"buildId", buildId}, {"rootGeometricError", rootError}}.dump(2);
+    std::cout << "modelPyramidModels=" << modelCount << " partial=" << (!failures.empty()) << std::endl;
+    return true;
+}
+
 bool exportTile(const fs::path& output, const fs::path& tileRoot, int maxLevel,
                 const osg::Vec3d& origin, json& result, std::string& error) {
     std::cerr << "phase=export-start tile=" << tileRoot.stem().string() << std::endl;
@@ -273,6 +697,7 @@ bool exportTile(const fs::path& output, const fs::path& tileRoot, int maxLevel,
     const std::string tileName = tileRoot.stem().string();
     const fs::path tileDir = output / "Tiles" / tileName;
     const fs::path proxyDir = output / "Work" / "proxy" / tileName;
+    const fs::path topProxyDir = output / "Work" / "top" / "leaves";
     const fs::path fullDir = output / "Work" / "full" / tileName;
     const fs::path parentB3dm = tileDir / "parent.b3dm";
     if (isCurrentTileOutput(tileDir / "tileset.json", tileDir / "content-report.json", parentB3dm, origin)) {
@@ -289,7 +714,8 @@ bool exportTile(const fs::path& output, const fs::path& tileRoot, int maxLevel,
     // Preserve the source PagedLOD root as coarse fallback.  Leaf-only output
     // drops this valid parent representation and exposes incomplete child imagery.
     const fs::path parentFull = fullDir / "parent.fullbin";
-    const fs::path parentProxy = proxyDir / "parent.proxybin";
+    fs::create_directories(topProxyDir);
+    const fs::path parentProxy = topProxyDir / (tileName + ".proxybin");
     json parentResponse;
     const json parentRequest = {{"inputs", {toUtf8Path(tileRoot)}},
             {"full", {{"output", toUtf8Path(parentFull)}, {"b3dm", toUtf8Path(parentB3dm)},
@@ -388,11 +814,18 @@ bool exportTile(const fs::path& output, const fs::path& tileRoot, int maxLevel,
 
 int main(int argc, char** argv) {
     std::cerr << "FullProxyRunner start version=" << RUNNER_VERSION << std::endl;
+    for (int i = 1; i < argc; ++i) {
+        if (std::string(argv[i]) == "--worker") return runWorker();
+    }
     fs::path input, output;
     int threads = std::max(1u, std::thread::hardware_concurrency() / 2);
     int maxLevel = INT_MAX;
     std::string requestedTile;
     fs::path manifestPath;
+    fs::path profilePath;
+    bool buildTopPyramid = false;
+    std::size_t topTargetTriangles = 250000;
+    double topTextureScale = 0.5;
     osg::Vec3d origin(0.0, 0.0, 0.0);
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -402,6 +835,10 @@ int main(int argc, char** argv) {
         else if (arg == "--max-level" && i + 1 < argc) maxLevel = std::stoi(argv[++i]);
         else if (arg == "--tile" && i + 1 < argc) requestedTile = argv[++i];
         else if (arg == "--manifest" && i + 1 < argc) manifestPath = argv[++i];
+        else if (arg == "--profile" && i + 1 < argc) profilePath = argv[++i];
+        else if (arg == "--build-top-pyramid") buildTopPyramid = true;
+        else if (arg == "--top-target-triangles" && i + 1 < argc) topTargetTriangles = std::stoull(argv[++i]);
+        else if (arg == "--top-texture-scale" && i + 1 < argc) topTextureScale = std::stod(argv[++i]);
         else if (arg == "--local-origin" && i + 3 < argc) {
             // Do not combine increments in one call: C++ does not guarantee
             // argument evaluation order, which can permute X/Y/Z.
@@ -413,8 +850,21 @@ int main(int argc, char** argv) {
     }
     const fs::path data = input / "Data";
     if (input.empty() || output.empty() || !fs::is_directory(data)) {
-        std::cerr << "Usage: FullProxyRunner --input <OSGB root> --output <output root> [--threads N] [--tile Tile_name] [--max-level N] [--local-origin x y z] [--manifest PATH]" << std::endl;
+        std::cerr << "Usage: FullProxyRunner --input <OSGB root> --output <output root> [--threads N] [--tile Tile_name] [--max-level N] [--local-origin x y z] [--manifest PATH] [--build-top-pyramid] [--profile PATH]" << std::endl;
         return 2;
+    }
+    if (buildTopPyramid) {
+        if (!fs::is_directory(output / "Tiles") || topTargetTriangles == 0
+                || !(topTextureScale > 0.0 && topTextureScale <= 1.0)) {
+            std::cerr << "Invalid model-pyramid output or budget" << std::endl;
+            return 2;
+        }
+        std::string topError;
+        if (!buildTopModelPyramid(input, output, profilePath, topTargetTriangles, topTextureScale, topError)) {
+            std::cerr << "modelPyramidFailed=" << topError << std::endl;
+            return 1;
+        }
+        return 0;
     }
     std::cerr << "phase=arguments-valid input=" << toUtf8Path(input)
               << " output=" << toUtf8Path(output) << std::endl;
@@ -457,5 +907,7 @@ int main(int argc, char** argv) {
     if (!manifestPath.parent_path().empty()) fs::create_directories(manifestPath.parent_path());
     std::ofstream(manifestPath) << json{{"completed", completed}, {"failed", failed}}.dump(2);
     std::cout << "completed=" << completed.size() << " failed=" << failed.size() << std::endl;
-    return failed.empty() ? 0 : 1;
+    // A mixed source is a usable partial result: keep the pipeline moving when
+    // at least one tile completed. Only an all-failed batch is a failed run.
+    return completed.empty() ? 1 : 0;
 }

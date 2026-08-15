@@ -2,6 +2,8 @@
 #include <OSGConvert/OSGParseVisitor.h>
 #include <osgDB/ReadFile>
 #include <osgDB/Registry>
+#include <osg/Geometry>
+#include <osg/TriangleIndexFunctor>
 #include <osg/Group>
 #include <osg/CopyOp>
 #include <osgUtil/Simplifier>
@@ -137,91 +139,112 @@ namespace {
         return metadata;
     }
 
-    // A binary Proxy contains already-decoded meshes, so parent construction must
-    // not go back through OSG. Keep evenly distributed triangles and compact the
-    // vertex streams. This is deliberately conservative: it respects a hard
-    // triangle budget without altering Full meshes or source textures.
-    void reduceMesh(CesiumMesh& mesh, std::size_t targetTriangles) {
+    // Simplify an already-normalized Proxy mesh with edge collapses.  The old
+    // implementation sampled disconnected triangles to hit the budget; that
+    // created visible holes in every upper-level model.  osgUtil::Simplifier
+    // keeps a continuous surface and interpolates UVs/normals as vertices move.
+    std::size_t reduceMesh(CesiumMesh& mesh, std::size_t targetTriangles) {
         const std::size_t sourceTriangles = mesh.indices.size() / 3;
         if (targetTriangles == 0) {
             mesh.indices.clear();
-            return;
+            return 0;
         }
-        if (sourceTriangles <= targetTriangles) return;
-        std::vector<std::uint32_t> selected;
-        selected.reserve(targetTriangles * 3);
-        for (std::size_t outputTriangle = 0; outputTriangle < targetTriangles; ++outputTriangle) {
-            const std::size_t sourceTriangle = std::min(sourceTriangles - 1,
-                (outputTriangle * sourceTriangles) / targetTriangles);
-            selected.insert(selected.end(), mesh.indices.begin() + static_cast<std::ptrdiff_t>(sourceTriangle * 3),
-                            mesh.indices.begin() + static_cast<std::ptrdiff_t>(sourceTriangle * 3 + 3));
+        if (sourceTriangles <= targetTriangles) return sourceTriangles;
+        // Proxy binaries currently contain only the standard vertex streams.
+        // If custom attributes are added later, retaining the original mesh is
+        // safer than silently dropping attributes the OSG simplifier cannot map.
+        if (!mesh.batchIDs.empty() || !mesh.vertexDatas.empty()) return sourceTriangles;
+        osg::ref_ptr<osg::Geometry> geometry = new osg::Geometry();
+        geometry->setVertexArray(new osg::Vec3Array(mesh.vertex.begin(), mesh.vertex.end()));
+        if (mesh.normals.size() == mesh.vertex.size()) {
+            geometry->setNormalArray(new osg::Vec3Array(mesh.normals.begin(), mesh.normals.end()), osg::Array::BIND_PER_VERTEX);
         }
-        mesh.indices = std::move(selected);
+        if (mesh.texcoords.size() == mesh.vertex.size()) {
+            geometry->setTexCoordArray(0, new osg::Vec2Array(mesh.texcoords.begin(), mesh.texcoords.end()), osg::Array::BIND_PER_VERTEX);
+        }
+        osg::ref_ptr<osg::DrawElementsUInt> triangles = new osg::DrawElementsUInt(GL_TRIANGLES);
+        triangles->assign(mesh.indices.begin(), mesh.indices.end());
+        geometry->addPrimitiveSet(triangles);
 
-        // Keeping the original vertex streams defeats the point of a triangle
-        // budget: parent proxies would still carry every source vertex and make
-        // upper-level B3DM encoding memory-bound. Remap every referenced vertex
-        // into compact streams, while preserving any optional per-vertex data.
-        const std::size_t sourceVertexCount = mesh.vertex.size();
-        if (sourceVertexCount == 0) return;
-        std::vector<std::uint32_t> remap(sourceVertexCount, std::numeric_limits<std::uint32_t>::max());
-        std::vector<std::uint32_t> used;
-        used.reserve(mesh.indices.size());
-        for (auto& index : mesh.indices) {
-            if (index >= sourceVertexCount) continue;
-            if (remap[index] == std::numeric_limits<std::uint32_t>::max()) {
-                remap[index] = static_cast<std::uint32_t>(used.size());
-                used.push_back(index);
-            }
-            index = remap[index];
+        osgUtil::Simplifier simplifier(static_cast<double>(targetTriangles) / static_cast<double>(sourceTriangles));
+        simplifier.setDoTriStrip(false);
+        simplifier.setSmoothing(false);
+        simplifier.simplify(*geometry);
+
+        const auto* vertices = dynamic_cast<const osg::Vec3Array*>(geometry->getVertexArray());
+        const auto* normals = dynamic_cast<const osg::Vec3Array*>(geometry->getNormalArray());
+        const auto* texcoords = dynamic_cast<const osg::Vec2Array*>(geometry->getTexCoordArray(0));
+        if (!vertices || vertices->empty()) return sourceTriangles;
+
+        CesiumMesh simplified;
+        simplified.material = mesh.material;
+        simplified.tileCoordinateSystemToWorld = mesh.tileCoordinateSystemToWorld;
+        simplified.vertex.assign(vertices->begin(), vertices->end());
+        if (normals && normals->size() == vertices->size()) {
+            simplified.normals.assign(normals->begin(), normals->end());
         }
-        auto compact = [&used, sourceVertexCount](auto& values) {
-            if (values.size() != sourceVertexCount) return;
-            std::decay_t<decltype(values)> compacted;
-            compacted.reserve(used.size());
-            for (auto index : used) compacted.push_back(values[index]);
-            values = std::move(compacted);
-        };
-        compact(mesh.vertex);
-        compact(mesh.normals);
-        compact(mesh.texcoords);
-        compact(mesh.batchIDs);
-        for (auto& data : mesh.vertexDatas) {
-            if (data.values.empty() || data.values.size() % sourceVertexCount != 0) continue;
-            const std::size_t components = data.values.size() / sourceVertexCount;
-            std::vector<float> compacted;
-            compacted.reserve(used.size() * components);
-            for (auto index : used) {
-                const auto begin = data.values.begin() + static_cast<std::ptrdiff_t>(index * components);
-                compacted.insert(compacted.end(), begin, begin + static_cast<std::ptrdiff_t>(components));
-            }
-            data.values = std::move(compacted);
+        if (texcoords && texcoords->size() == vertices->size()) {
+            simplified.texcoords.assign(texcoords->begin(), texcoords->end());
         }
+        struct Collector {
+            const osg::Vec3Array* vertices;
+            CesiumMesh* output;
+            void operator()(unsigned int a, unsigned int b, unsigned int c) const {
+                if (a >= vertices->size() || b >= vertices->size() || c >= vertices->size()
+                        || a == b || b == c || a == c) return;
+                output->indices.push_back(a);
+                output->indices.push_back(b);
+                output->indices.push_back(c);
+            }
+        } collector{vertices, &simplified};
+        osg::TriangleIndexFunctor<Collector> functor;
+        static_cast<Collector&>(functor) = collector;
+        geometry->accept(functor);
+        if (!simplified.indices.empty() && simplified.indices.size() / 3 < sourceTriangles) {
+            mesh = std::move(simplified);
+            return mesh.indices.size() / 3;
+        }
+        return sourceTriangles;
     }
 
     double simplifyToTriangleBudget(OSGExtractResult& result, std::size_t targetTriangles) {
         std::size_t sourceTriangles = 0;
         for (const auto& mesh : result.meshes) sourceTriangles += mesh.indices.size() / 3;
         if (targetTriangles == 0 || sourceTriangles <= targetTriangles) return 0.0;
-        std::size_t remaining = targetTriangles;
+        const OSGExtractMetadata sourceMetadata = buildMetadata(result);
+        // Keep a small connected patch from every non-empty source mesh.  A
+        // global budget smaller than the number of materials used to erase the
+        // later meshes completely, which turned whole spatial patches into
+        // holes at the top level.
+        constexpr std::size_t MIN_TRIANGLES_PER_MESH = 4;
+        std::size_t minimumRequired = 0;
+        for (const auto& mesh : result.meshes) {
+            minimumRequired += std::min(MIN_TRIANGLES_PER_MESH, mesh.indices.size() / 3);
+        }
+        const std::size_t effectiveTarget = std::max(targetTriangles, minimumRequired);
+        std::size_t remaining = effectiveTarget;
+        std::size_t remainingSource = sourceTriangles;
+        std::size_t remainingMinimum = minimumRequired;
         for (std::size_t i = 0; i < result.meshes.size(); ++i) {
             auto& mesh = result.meshes[i];
             const std::size_t triangles = mesh.indices.size() / 3;
-            std::size_t allocation = static_cast<std::size_t>(
-                (static_cast<long double>(triangles) * targetTriangles) / sourceTriangles);
-            // Distribute one triangle only while budget remains. This preserves
-            // a true global upper bound even for datasets containing thousands
-            // of tiny meshes.
-            if (allocation == 0 && triangles > 0 && remaining > 0) allocation = 1;
-            allocation = std::min(allocation, remaining);
-            reduceMesh(mesh, allocation);
-            remaining -= std::min(remaining, allocation);
+            const std::size_t floor = std::min(MIN_TRIANGLES_PER_MESH, triangles);
+            remainingMinimum -= std::min(remainingMinimum, floor);
+            std::size_t allocation = remainingSource == 0 ? floor : static_cast<std::size_t>(
+                (static_cast<long double>(triangles) * remaining) / remainingSource);
+            const std::size_t available = remaining > remainingMinimum ? remaining - remainingMinimum : 0;
+            allocation = std::max(floor, std::min(allocation, available));
+            const std::size_t actual = reduceMesh(mesh, allocation);
+            remaining -= std::min(remaining, actual);
+            remainingSource -= std::min(remainingSource, triangles);
         }
         result.meshes.erase(std::remove_if(result.meshes.begin(), result.meshes.end(),
                 [](const CesiumMesh& mesh) { return mesh.indices.empty(); }), result.meshes.end());
-        OSGExtractMetadata before = buildMetadata(result);
-        const double diagonal = (before.boundingBox._max - before.boundingBox._min).length();
-        return diagonal * (1.0 - static_cast<double>(targetTriangles) / static_cast<double>(sourceTriangles));
+        std::size_t actualTriangles = 0;
+        for (const auto& mesh : result.meshes) actualTriangles += mesh.indices.size() / 3;
+        const double diagonal = (sourceMetadata.boundingBox._max - sourceMetadata.boundingBox._min).length();
+        return diagonal * (1.0 - std::min(1.0,
+            static_cast<double>(actualTriangles) / static_cast<double>(sourceTriangles)));
     }
 
     bool writeTexture(std::ofstream& output, const std::optional<CesiumTexture>& texture) {

@@ -33,3 +33,15 @@ foreach ($tile in $tiles) {
 while (($running | Where-Object { -not $_.HasExited }).Count -gt 0) { Start-Sleep -Seconds 3; $running = @($running | Where-Object { -not $_.HasExited }) }
 $completed = @(Get-ChildItem (Join-Path $OutputRoot 'Tiles') -Directory -ErrorAction SilentlyContinue | Where-Object { Test-Path (Join-Path $_.FullName 'content-report.json') }).Count
 Log "conversion-finished completed_tiles=$completed expected_tiles=$($tiles.Count)"
+if ($completed -gt 0) {
+    $topOut = Join-Path $logs 'top-model.out.log'
+    $topErr = Join-Path $logs 'top-model.err.log'
+    Log "model-pyramid-start completed_tiles=$completed expected_tiles=$($tiles.Count)"
+    $top = Start-Process -FilePath $runner -WorkingDirectory $release -WindowStyle Hidden -Wait -PassThru `
+        -RedirectStandardOutput $topOut -RedirectStandardError $topErr `
+        -ArgumentList @('--input',$InputRoot,'--output',$OutputRoot,'--build-top-pyramid')
+    if ($top.ExitCode -ne 0) { throw "Model pyramid failed; see $topErr" }
+    Log "pipeline-complete entry=$(Join-Path $OutputRoot 'tileset.json')"
+} else {
+    throw 'All source tiles failed; model pyramid was not published.'
+}

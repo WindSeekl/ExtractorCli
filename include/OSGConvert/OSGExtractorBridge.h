@@ -66,8 +66,9 @@ bool WriteExtractB3dm(const OSGExtractResult& result, const std::string& outputP
 bool ReadExtractBinary(const std::string& inputPath, OSGExtractResult& result,
                        OSGExtractMetadata* metadata, std::string* errorMessage = nullptr);
 
-// Merges only previously written Proxy binaries. targetTriangles is a hard upper
-// budget when non-zero; it never causes a source OSGB read.
+// Merges only previously written Proxy binaries. targetTriangles is the desired
+// budget when non-zero; preserving a connected patch from every source material
+// may exceed it. This never causes a source OSGB read.
 bool MergeExtractBinaries(const std::vector<std::string>& inputPaths, const std::string& outputPath,
                           std::size_t targetTriangles, double textureScale,
                           OSGExtractMetadata* metadata, std::string* errorMessage = nullptr);
