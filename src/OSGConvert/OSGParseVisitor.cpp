@@ -6,6 +6,7 @@
 #include <osg/TriangleIndexFunctor>
 #include <osgUtil/MeshOptimizers>
 #include <iostream>
+#include <unordered_map>
 
 namespace scially {
 
@@ -188,9 +189,16 @@ std::optional<CesiumMesh> OSGParseVisitor::createMesh(const osg::Drawable* draw,
         const osg::Vec2Array* texcoords = nullptr;
         CesiumMesh* mesh = nullptr;
         const osg::Matrixd* transform = nullptr;
+        mutable std::unordered_map<unsigned int, std::uint32_t> outputIndices;
 
         void appendVertex(unsigned int sourceIndex) const {
             if (!vertices || !hasVertex(vertices, sourceIndex)) {
+                return;
+            }
+
+            const auto existing = outputIndices.find(sourceIndex);
+            if (existing != outputIndices.end()) {
+                mesh->indices.push_back(existing->second);
                 return;
             }
 
@@ -199,9 +207,10 @@ std::optional<CesiumMesh> OSGParseVisitor::createMesh(const osg::Drawable* draw,
             mesh->vertex.push_back(osg::Vec3f(static_cast<float>(transformedVertex.x()),
                                                static_cast<float>(transformedVertex.y()),
                                                static_cast<float>(transformedVertex.z())));
-            mesh->normals.push_back(readNormal(normals, sourceIndex));
             mesh->texcoords.push_back(readTexcoord(texcoords, sourceIndex));
-            mesh->indices.push_back(static_cast<uint32_t>(mesh->vertex.size() - 1));
+            const auto outputIndex = static_cast<std::uint32_t>(mesh->vertex.size() - 1);
+            outputIndices.emplace(sourceIndex, outputIndex);
+            mesh->indices.push_back(outputIndex);
         }
 
         void operator()(unsigned int a, unsigned int b, unsigned int c) const {

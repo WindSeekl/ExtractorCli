@@ -41,7 +41,7 @@ namespace {
 constexpr std::uintmax_t GROUP_BYTE_BUDGET = 32ULL * 1024ULL * 1024ULL;
 // Bump this whenever the on-disk tile profile changes.  It prevents a resume
 // run from accepting files emitted by the accidental full-texture build.
-constexpr const char* RUNNER_VERSION = "native-full-proxy-v40-compact-publish";
+constexpr const char* RUNNER_VERSION = "native-full-proxy-v42-indexed-jpeg";
 constexpr int GL_REPEAT_VALUE = 10497;
 constexpr int GL_MIRRORED_REPEAT_VALUE = 33648;
 constexpr int GL_CLAMP_TO_EDGE_VALUE = 33071;

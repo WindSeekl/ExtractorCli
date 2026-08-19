@@ -123,12 +123,9 @@ bool CesiumTexture::toGltfImage(tinygltf::Image& image) const {
     if (width <= 0 || height <= 0 || data.size() != static_cast<std::size_t>(width) * height * 3) return false;
     if (!alpha.empty() && alpha.size() != static_cast<std::size_t>(width) * height) return false;
     image.image.clear();
-    // Full leaves must preserve every decoded source texel. JPEG quality 90
-    // keeps the image dimensions but still introduces visible near-field loss.
-    // Proxies are downscaled in their own pipeline; this native Full writer is
-    // intentionally lossless.
     const std::size_t rowBytes = static_cast<std::size_t>(width) * 3;
-    const int components = hasAlphaMask() ? 4 : 3;
+    const bool hasAlpha = hasAlphaMask();
+    const int components = hasAlpha ? 4 : 3;
     std::vector<unsigned char> topDown(static_cast<std::size_t>(width) * height * components);
     for (int row = 0; row < height; ++row) {
         // OSG decoded this dataset as BOTTOM_LEFT and its UVs are authored in
@@ -143,15 +140,18 @@ bool CesiumTexture::toGltfImage(tinygltf::Image& image) const {
             if (components == 4) targetRgb[3] = alpha[static_cast<std::size_t>(row) * width + column];
         }
     }
-    const int written = stbi_write_png_to_func(
-        [](void* context, void* bytes, int size) {
-            auto& target = *static_cast<tinygltf::Image*>(context);
-            const auto* first = static_cast<unsigned char*>(bytes);
-            target.image.insert(target.image.end(), first, first + size);
-        },
-        &image, width, height, components, topDown.data(), width * components);
+    const auto appendBytes = [](void* context, void* bytes, int size) {
+        auto& target = *static_cast<tinygltf::Image*>(context);
+        const auto* first = static_cast<unsigned char*>(bytes);
+        target.image.insert(target.image.end(), first, first + size);
+    };
+    const int written = hasAlpha
+        ? stbi_write_png_to_func(
+            appendBytes, &image, width, height, components, topDown.data(), width * components)
+        : stbi_write_jpg_to_func(
+            appendBytes, &image, width, height, components, topDown.data(), 92);
     if (written <= 0) return false;
-    image.mimeType = "image/png";
+    image.mimeType = hasAlpha ? "image/png" : "image/jpeg";
     return true;
 }
 
