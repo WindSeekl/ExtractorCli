@@ -8,7 +8,9 @@
 #include <osg/CopyOp>
 #include <osgUtil/Simplifier>
 #include <nlohmann/json.hpp>
+#include <tiny_gltf.h>
 #include <cstdint>
+#include <cstring>
 #include <fstream>
 #include <filesystem>
 #include <numeric>
@@ -71,6 +73,115 @@ namespace {
         values.resize(size);
         if (size > 0) input.read(reinterpret_cast<char*>(values.data()), sizeof(T) * size);
         return input.good();
+    }
+
+    std::uint32_t readUint32(const std::vector<unsigned char>& bytes, std::size_t offset) {
+        if (offset + 4 > bytes.size()) return 0;
+        return static_cast<std::uint32_t>(bytes[offset])
+            | (static_cast<std::uint32_t>(bytes[offset + 1]) << 8)
+            | (static_cast<std::uint32_t>(bytes[offset + 2]) << 16)
+            | (static_cast<std::uint32_t>(bytes[offset + 3]) << 24);
+    }
+
+    bool accessorBytes(const tinygltf::Model& model, int accessorIndex, int componentType, int type,
+                       std::size_t elementBytes, const unsigned char*& data, std::size_t& stride,
+                       std::size_t& count) {
+        if (accessorIndex < 0 || accessorIndex >= static_cast<int>(model.accessors.size())) return false;
+        const auto& accessor = model.accessors[accessorIndex];
+        if (accessor.componentType != componentType || accessor.type != type
+                || accessor.bufferView < 0 || accessor.bufferView >= static_cast<int>(model.bufferViews.size())) return false;
+        const auto& view = model.bufferViews[accessor.bufferView];
+        if (view.buffer < 0 || view.buffer >= static_cast<int>(model.buffers.size())) return false;
+        const auto& buffer = model.buffers[view.buffer];
+        stride = view.byteStride > 0 ? static_cast<std::size_t>(view.byteStride) : elementBytes;
+        count = accessor.count;
+        if (stride < elementBytes || view.byteOffset > buffer.data.size()
+                || accessor.byteOffset > buffer.data.size() - view.byteOffset) return false;
+        const std::size_t offset = view.byteOffset + accessor.byteOffset;
+        if (count > 0 && (elementBytes > buffer.data.size() - offset
+                || (count - 1) > (buffer.data.size() - offset - elementBytes) / stride)) return false;
+        data = buffer.data.data() + offset;
+        return true;
+    }
+
+    bool readVec3Accessor(const tinygltf::Model& model, int accessorIndex, std::vector<osg::Vec3f>& target) {
+        const unsigned char* data = nullptr; std::size_t stride = 0, count = 0;
+        if (!accessorBytes(model, accessorIndex, TINYGLTF_COMPONENT_TYPE_FLOAT, TINYGLTF_TYPE_VEC3,
+                           sizeof(float) * 3, data, stride, count)) return false;
+        target.resize(count);
+        for (std::size_t i = 0; i < count; ++i) {
+            float values[3]; std::memcpy(values, data + i * stride, sizeof(values));
+            target[i].set(values[0], values[1], values[2]);
+        }
+        return true;
+    }
+
+    bool readVec2Accessor(const tinygltf::Model& model, int accessorIndex, std::vector<osg::Vec2f>& target) {
+        const unsigned char* data = nullptr; std::size_t stride = 0, count = 0;
+        if (!accessorBytes(model, accessorIndex, TINYGLTF_COMPONENT_TYPE_FLOAT, TINYGLTF_TYPE_VEC2,
+                           sizeof(float) * 2, data, stride, count)) return false;
+        target.resize(count);
+        for (std::size_t i = 0; i < count; ++i) {
+            float values[2]; std::memcpy(values, data + i * stride, sizeof(values));
+            target[i].set(values[0], values[1]);
+        }
+        return true;
+    }
+
+    bool readIndexAccessor(const tinygltf::Model& model, int accessorIndex, std::vector<std::uint32_t>& target) {
+        const unsigned char* data = nullptr; std::size_t stride = 0, count = 0;
+        if (!accessorBytes(model, accessorIndex, TINYGLTF_COMPONENT_TYPE_UNSIGNED_INT, TINYGLTF_TYPE_SCALAR,
+                           sizeof(std::uint32_t), data, stride, count)) return false;
+        target.resize(count);
+        for (std::size_t i = 0; i < count; ++i) std::memcpy(&target[i], data + i * stride, sizeof(std::uint32_t));
+        return true;
+    }
+
+    bool readTexture(const tinygltf::Model& model, int textureIndex, std::optional<CesiumTexture>& target) {
+        if (textureIndex < 0 || textureIndex >= static_cast<int>(model.textures.size())) return false;
+        const auto& gltfTexture = model.textures[textureIndex];
+        if (gltfTexture.source < 0 || gltfTexture.source >= static_cast<int>(model.images.size())) return false;
+        const auto& image = model.images[gltfTexture.source];
+        if (image.width <= 0 || image.height <= 0 || image.component < 1 || image.component > 4) return false;
+        const std::size_t pixels = static_cast<std::size_t>(image.width) * image.height;
+        if (pixels > std::numeric_limits<std::size_t>::max() / static_cast<std::size_t>(image.component)
+                || image.image.size() < pixels * static_cast<std::size_t>(image.component)) return false;
+        CesiumTexture texture;
+        texture.width = image.width; texture.height = image.height; texture.name = image.name;
+        texture.data.resize(pixels * 3);
+        if (image.component == 2 || image.component == 4) texture.alpha.resize(pixels);
+        for (std::size_t i = 0; i < pixels; ++i) {
+            const auto* source = image.image.data() + i * image.component;
+            auto* rgb = texture.data.data() + i * 3;
+            rgb[0] = source[0]; rgb[1] = image.component > 2 ? source[1] : source[0];
+            rgb[2] = image.component > 2 ? source[2] : source[0];
+            if (!texture.alpha.empty()) texture.alpha[i] = source[image.component == 2 ? 1 : 3];
+        }
+        if (!texture.alpha.empty() && std::all_of(texture.alpha.begin(), texture.alpha.end(),
+                [](unsigned char value) { return value == 255; })) texture.alpha.clear();
+        if (gltfTexture.sampler >= 0 && gltfTexture.sampler < static_cast<int>(model.samplers.size())) {
+            texture.wrapS = model.samplers[gltfTexture.sampler].wrapS;
+            texture.wrapT = model.samplers[gltfTexture.sampler].wrapT;
+        }
+        target = std::move(texture);
+        return true;
+    }
+
+    bool readMaterial(const tinygltf::Model& model, const tinygltf::Primitive& primitive, CesiumMaterial& target) {
+        if (primitive.material < 0) return true;
+        if (primitive.material >= static_cast<int>(model.materials.size())) return false;
+        const auto& material = model.materials[primitive.material];
+        const auto& pbr = material.pbrMetallicRoughness;
+        if (pbr.baseColorFactor.size() == 4) target.baseColorFactor.set(
+                static_cast<float>(pbr.baseColorFactor[0]), static_cast<float>(pbr.baseColorFactor[1]),
+                static_cast<float>(pbr.baseColorFactor[2]), static_cast<float>(pbr.baseColorFactor[3]));
+        target.metallicFactor = static_cast<float>(pbr.metallicFactor);
+        target.roughnessFactor = static_cast<float>(pbr.roughnessFactor);
+        target.alphaCutoff = static_cast<float>(material.alphaCutoff);
+        target.doubleSided = material.doubleSided;
+        if (pbr.baseColorTexture.index >= 0 && !readTexture(model, pbr.baseColorTexture.index, target.baseColorTexture)) return false;
+        if (material.normalTexture.index >= 0 && !readTexture(model, material.normalTexture.index, target.normalTexture)) return false;
+        return true;
     }
 
     bool validateTexture(const std::optional<CesiumTexture>& texture, const char* role,
@@ -522,6 +633,62 @@ bool ReadExtractBinary(const std::string& inputPath, OSGExtractResult& result,
     return true;
 }
 
+bool ReadExtractB3dm(const std::string& inputPath, OSGExtractResult& result,
+                     OSGExtractMetadata* metadata, std::string* errorMessage) {
+    std::ifstream input(inputPath, std::ios::binary);
+    std::vector<unsigned char> bytes((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+    if (bytes.size() < 28 || std::memcmp(bytes.data(), "b3dm", 4) != 0 || readUint32(bytes, 4) != 1
+            || readUint32(bytes, 8) != bytes.size()) {
+        if (errorMessage) *errorMessage = "Invalid native B3DM: " + inputPath;
+        return false;
+    }
+    const std::size_t featureJson = readUint32(bytes, 12), featureBinary = readUint32(bytes, 16);
+    const std::size_t batchJson = readUint32(bytes, 20), batchBinary = readUint32(bytes, 24);
+    const std::size_t glbOffset = 28 + featureJson + featureBinary + batchJson + batchBinary;
+    if (glbOffset >= bytes.size() || bytes.size() - glbOffset > std::numeric_limits<unsigned int>::max()) {
+        if (errorMessage) *errorMessage = "Invalid native B3DM payload: " + inputPath;
+        return false;
+    }
+    tinygltf::Model model;
+    tinygltf::TinyGLTF loader;
+    std::string warning, parseError;
+    if (!loader.LoadBinaryFromMemory(&model, &parseError, &warning, bytes.data() + glbOffset,
+            static_cast<unsigned int>(bytes.size() - glbOffset), std::filesystem::path(inputPath).parent_path().string())) {
+        if (errorMessage) *errorMessage = "Cannot read native B3DM GLB: " + parseError;
+        return false;
+    }
+    result.meshes.clear();
+    for (const auto& gltfMesh : model.meshes) for (const auto& primitive : gltfMesh.primitives) {
+        if (primitive.mode != TINYGLTF_MODE_TRIANGLES || primitive.indices < 0) {
+            if (errorMessage) *errorMessage = "Unsupported native B3DM primitive: " + inputPath;
+            return false;
+        }
+        const auto position = primitive.attributes.find("POSITION");
+        if (position == primitive.attributes.end()) {
+            if (errorMessage) *errorMessage = "Native B3DM primitive has no POSITION: " + inputPath;
+            return false;
+        }
+        CesiumMesh mesh;
+        if (!readVec3Accessor(model, position->second, mesh.vertex)
+                || !readIndexAccessor(model, primitive.indices, mesh.indices)
+                || !readMaterial(model, primitive, mesh.material)) {
+            if (errorMessage) *errorMessage = "Unsupported native B3DM attribute or material: " + inputPath;
+            return false;
+        }
+        const auto normal = primitive.attributes.find("NORMAL");
+        if (normal != primitive.attributes.end() && !readVec3Accessor(model, normal->second, mesh.normals)) return false;
+        const auto texcoord = primitive.attributes.find("TEXCOORD_0");
+        if (texcoord != primitive.attributes.end() && !readVec2Accessor(model, texcoord->second, mesh.texcoords)) return false;
+        result.meshes.push_back(std::move(mesh));
+    }
+    if (!validateResult(result, errorMessage)) {
+        if (errorMessage) *errorMessage = "Invalid native B3DM " + inputPath + ": " + *errorMessage;
+        return false;
+    }
+    if (metadata) *metadata = buildMetadata(result);
+    return true;
+}
+
 bool MergeExtractBinaries(const std::vector<std::string>& inputPaths, const std::string& outputPath,
                           std::size_t targetTriangles, double textureScale,
                           OSGExtractMetadata* metadata, std::string* errorMessage) {
@@ -565,6 +732,38 @@ bool MergeExtractBinaries(const std::vector<std::string>& inputPaths, const std:
         }
     }
     if (!WriteExtractBinary(merged, outputPath, metadata, errorMessage)) return false;
+    if (metadata) metadata->geometricError = geometricError;
+    return true;
+}
+
+bool MergeExtractB3dms(const std::vector<std::string>& inputPaths, const std::string& outputPath,
+                       std::size_t targetTriangles, double textureScale,
+                       OSGExtractMetadata* metadata, std::string* errorMessage) {
+    OSGExtractResult merged;
+    for (const auto& inputPath : inputPaths) {
+        OSGExtractResult child;
+        if (!ReadExtractB3dm(inputPath, child, nullptr, errorMessage)) return false;
+        merged.meshes.insert(merged.meshes.end(), child.meshes.begin(), child.meshes.end());
+    }
+    const double geometricError = simplifyToTriangleBudget(merged, targetTriangles);
+    if (textureScale > 0.0 && textureScale < 1.0) {
+        for (auto& mesh : merged.meshes) for (auto* texture : {&mesh.material.baseColorTexture, &mesh.material.normalTexture}) {
+            if (!*texture || (*texture)->width <= 0 || (*texture)->height <= 0) continue;
+            auto& source = **texture;
+            const int width = std::min(source.width, std::max(64, static_cast<int>(std::round(source.width * textureScale))));
+            const int height = std::min(source.height, std::max(64, static_cast<int>(std::round(source.height * textureScale))));
+            std::vector<unsigned char> scaled(static_cast<std::size_t>(width) * height * 3);
+            std::vector<unsigned char> scaledAlpha(source.alpha.empty() ? 0 : static_cast<std::size_t>(width) * height);
+            for (int y = 0; y < height; ++y) for (int x = 0; x < width; ++x) {
+                const int sx = std::min(source.width - 1, static_cast<int>(static_cast<long long>(x) * source.width / width));
+                const int sy = std::min(source.height - 1, static_cast<int>(static_cast<long long>(y) * source.height / height));
+                for (int c = 0; c < 3; ++c) scaled[(y * width + x) * 3 + c] = source.data[(sy * source.width + sx) * 3 + c];
+                if (!scaledAlpha.empty()) scaledAlpha[y * width + x] = source.alpha[sy * source.width + sx];
+            }
+            source.width = width; source.height = height; source.data = std::move(scaled); source.alpha = std::move(scaledAlpha);
+        }
+    }
+    if (!WriteExtractB3dm(merged, outputPath, metadata, errorMessage)) return false;
     if (metadata) metadata->geometricError = geometricError;
     return true;
 }

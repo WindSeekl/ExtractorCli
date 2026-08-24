@@ -19,6 +19,7 @@
 #include <regex>
 #include <set>
 #include <sstream>
+#include <system_error>
 #include <thread>
 
 #ifdef _WIN32
@@ -39,6 +40,7 @@ namespace fs = std::filesystem;
 
 namespace {
 constexpr std::uintmax_t GROUP_BYTE_BUDGET = 32ULL * 1024ULL * 1024ULL;
+constexpr double MIDDLE_GEOMETRIC_ERROR = 2.0;
 // Bump this whenever the on-disk tile profile changes.  It prevents a resume
 // run from accepting files emitted by the accidental full-texture build.
 constexpr const char* RUNNER_VERSION = "native-full-proxy-v42-indexed-jpeg";
@@ -685,6 +687,120 @@ bool buildTopModelPyramid(const fs::path& input, const fs::path& output, const f
     return true;
 }
 
+bool buildMiddleLods(const fs::path& input, const fs::path& output, const std::string& requestedTile,
+                     int middleMaxLevel, json& report, std::string& error) {
+    const fs::path tilesDirectory = output / "Tiles";
+    if (!fs::is_directory(tilesDirectory)) { error = "Tile output directory is missing"; return false; }
+    json completed = json::array(), failed = json::array(), skipped = json::array();
+    for (const auto& entry : fs::directory_iterator(tilesDirectory)) {
+        if (!entry.is_directory()) continue;
+        if (!requestedTile.empty() && entry.path().filename().string() != requestedTile) continue;
+        const std::string tileName = entry.path().filename().string();
+        const fs::path tilesetPath = entry.path() / "tileset.json";
+        json tileset;
+        if (!readJsonFile(tilesetPath, tileset) || !tileset.contains("root")) {
+            failed.push_back({{"tile", entry.path().filename().string()}, {"reason", "Invalid Tile tileset"}});
+            continue;
+        }
+        json detailChildren = tileset["root"].value("children", json::array());
+        if (detailChildren.size() == 1) {
+            const std::string uri = detailChildren[0].value("content", json::object()).value("uri", "");
+            if (uri == "middle.b3dm") {
+                // A middle LOD is considered resumable only after both its content and
+                // the atomically-published tileset reference are present. If interruption
+                // happens earlier, regenerate this Tile rather than trusting a partial file.
+                const fs::path middleB3dm = entry.path() / "middle.b3dm";
+                std::error_code fileError;
+                const bool middlePublished = fs::is_regular_file(middleB3dm, fileError)
+                        && !fileError && fs::file_size(middleB3dm, fileError) > 0 && !fileError;
+                if (middlePublished) {
+                    skipped.push_back({{"tile", tileName}, {"reason", "Middle LOD already published"}});
+                    continue;
+                }
+                detailChildren = detailChildren[0].value("children", json::array());
+            }
+        }
+        const fs::path sourceRoot = input / "Data" / tileName / (tileName + ".osgb");
+        std::set<fs::path> visiting;
+        std::vector<Leaf> middleLeaves;
+        collectLeaves(sourceRoot, "middle:" + tileName, middleMaxLevel, visiting, middleLeaves);
+        if (middleLeaves.empty()) {
+            skipped.push_back({{"tile", tileName}, {"reason", "No readable source middle-level node"}});
+            continue;
+        }
+        std::vector<std::string> inputs;
+        for (const auto& leaf : middleLeaves) inputs.push_back(toUtf8Path(leaf.path));
+        std::sort(inputs.begin(), inputs.end());
+        json sourceReport;
+        if (!readJsonFile(entry.path() / "content-report.json", sourceReport)) {
+            failed.push_back({{"tile", tileName}, {"reason", "Invalid Tile content report"}});
+            continue;
+        }
+        const auto localOrigin = sourceReport.value("localOrigin", json::array());
+        if (!localOrigin.is_array() || localOrigin.size() != 3) {
+            failed.push_back({{"tile", tileName}, {"reason", "Missing Tile local origin"}});
+            continue;
+        }
+        const fs::path middleB3dm = entry.path() / "middle.b3dm";
+        const fs::path work = output / "Work" / "middle" / tileName;
+        fs::create_directories(work);
+        const fs::path middleFull = work / "middle.fullbin";
+        const fs::path middleProxy = work / "middle.proxybin";
+        json response;
+        std::string middleError;
+        const json request = {{"inputs", inputs}, {"full", {{"output", toUtf8Path(middleFull)},
+                {"b3dm", toUtf8Path(middleB3dm)}, {"localOrigin", localOrigin}}},
+                {"proxy", {{"output", toUtf8Path(middleProxy)}, {"simplifyRatio", 1.0},
+                {"targetTriangles", 0}, {"textureScale", 1.0}}}};
+        std::cerr << "phase=middle-decode tile=" << tileName << " level=" << middleMaxLevel
+                  << " inputs=" << inputs.size() << std::endl;
+        OSGExtractResult ignored;
+        OSGExtractMetadata metadata;
+        if (!writeGroup(request, response, middleError) || !ReadExtractBinary(toUtf8Path(middleFull), ignored, &metadata, &middleError)
+                || metadata.triangleCount <= 2 || !hasValidBoundingBox(metadata)) {
+            fs::remove(middleB3dm);
+            fs::remove_all(work);
+            failed.push_back({{"tile", tileName}, {"reason", middleError.empty()
+                    ? "Invalid middle LOD output" : middleError}});
+            continue;
+        }
+        fs::remove_all(work);
+        json middle = {{"boundingVolume", tileset["root"].value("boundingVolume", json::object())},
+                {"geometricError", MIDDLE_GEOMETRIC_ERROR}, {"refine", "REPLACE"},
+                {"content", {{"uri", "middle.b3dm"}}}, {"children", detailChildren}};
+        tileset["root"]["children"] = json::array({std::move(middle)});
+        const fs::path staged = tilesetPath.string() + ".middle.tmp";
+        {
+            std::ofstream stream(staged);
+            stream << tileset.dump(2);
+            if (!stream) {
+                fs::remove(staged);
+                failed.push_back({{"tile", entry.path().filename().string()}, {"reason", "Failed to stage Tile tileset"}});
+                continue;
+            }
+        }
+        if (!replaceFileAtomically(staged, tilesetPath, middleError)) {
+            fs::remove(staged);
+            failed.push_back({{"tile", entry.path().filename().string()}, {"reason", middleError}});
+            continue;
+        }
+        completed.push_back({{"tile", tileName}, {"inputs", inputs.size()}, {"sourceLevel", middleMaxLevel},
+                {"triangles", metadata.triangleCount}, {"b3dm", toUtf8Path(middleB3dm)}});
+    }
+    report = {{"completed", completed}, {"failed", failed}, {"skipped", skipped},
+              {"sourceLevel", middleMaxLevel}};
+    const fs::path reportPath = output / "middle-lod-report.json";
+    const fs::path stagedReport = reportPath.string() + ".tmp";
+    std::ofstream(stagedReport) << report.dump(2);
+    std::string publishError;
+    if (!replaceFileAtomically(stagedReport, reportPath, publishError)) {
+        fs::remove(stagedReport); error = publishError; return false;
+    }
+    std::cout << "middleLodCompleted=" << completed.size() << " failed=" << failed.size()
+              << " skipped=" << skipped.size() << std::endl;
+    return true;
+}
+
 bool exportTile(const fs::path& output, const fs::path& tileRoot, int maxLevel,
                 const osg::Vec3d& origin, json& result, std::string& error) {
     std::cerr << "phase=export-start tile=" << tileRoot.stem().string() << std::endl;
@@ -824,6 +940,10 @@ int main(int argc, char** argv) {
     fs::path manifestPath;
     fs::path profilePath;
     bool buildTopPyramid = false;
+    bool buildMiddleLodsOnly = false;
+    // This dataset's detail leaves are normally L22.  L19 is the useful
+    // middle level: it retains city form while avoiding the L20 texture cost.
+    int middleMaxLevel = 19;
     std::size_t topTargetTriangles = 250000;
     double topTextureScale = 0.5;
     osg::Vec3d origin(0.0, 0.0, 0.0);
@@ -837,6 +957,8 @@ int main(int argc, char** argv) {
         else if (arg == "--manifest" && i + 1 < argc) manifestPath = argv[++i];
         else if (arg == "--profile" && i + 1 < argc) profilePath = argv[++i];
         else if (arg == "--build-top-pyramid") buildTopPyramid = true;
+        else if (arg == "--build-middle-lods") buildMiddleLodsOnly = true;
+        else if (arg == "--middle-max-level" && i + 1 < argc) middleMaxLevel = std::stoi(argv[++i]);
         else if (arg == "--top-target-triangles" && i + 1 < argc) topTargetTriangles = std::stoull(argv[++i]);
         else if (arg == "--top-texture-scale" && i + 1 < argc) topTextureScale = std::stod(argv[++i]);
         else if (arg == "--local-origin" && i + 3 < argc) {
@@ -850,8 +972,17 @@ int main(int argc, char** argv) {
     }
     const fs::path data = input / "Data";
     if (input.empty() || output.empty() || !fs::is_directory(data)) {
-        std::cerr << "Usage: FullProxyRunner --input <OSGB root> --output <output root> [--threads N] [--tile Tile_name] [--max-level N] [--local-origin x y z] [--manifest PATH] [--build-top-pyramid] [--profile PATH]" << std::endl;
+        std::cerr << "Usage: FullProxyRunner --input <OSGB root> --output <output root> [--threads N] [--tile Tile_name] [--max-level N] [--local-origin x y z] [--manifest PATH] [--build-middle-lods] [--middle-max-level N] [--build-top-pyramid] [--profile PATH]" << std::endl;
         return 2;
+    }
+    if (buildMiddleLodsOnly) {
+        json middleReport;
+        std::string middleError;
+        if (!buildMiddleLods(input, output, requestedTile, middleMaxLevel, middleReport, middleError)) {
+            std::cerr << "middleLodFailed=" << middleError << std::endl;
+            return 1;
+        }
+        return 0;
     }
     if (buildTopPyramid) {
         if (!fs::is_directory(output / "Tiles") || topTargetTriangles == 0

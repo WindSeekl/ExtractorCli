@@ -66,12 +66,22 @@ bool WriteExtractB3dm(const OSGExtractResult& result, const std::string& outputP
 bool ReadExtractBinary(const std::string& inputPath, OSGExtractResult& result,
                        OSGExtractMetadata* metadata, std::string* errorMessage = nullptr);
 
+// Reads only the self-contained B3DM layout emitted by WriteExtractB3dm.  It
+// allows post-processing existing group outputs into a middle LOD without
+// decoding their source OSGB files again.
+bool ReadExtractB3dm(const std::string& inputPath, OSGExtractResult& result,
+                     OSGExtractMetadata* metadata, std::string* errorMessage = nullptr);
+
 // Merges only previously written Proxy binaries. targetTriangles is the desired
 // budget when non-zero; preserving a connected patch from every source material
 // may exceed it. This never causes a source OSGB read.
 bool MergeExtractBinaries(const std::vector<std::string>& inputPaths, const std::string& outputPath,
                           std::size_t targetTriangles, double textureScale,
                           OSGExtractMetadata* metadata, std::string* errorMessage = nullptr);
+
+bool MergeExtractB3dms(const std::vector<std::string>& inputPaths, const std::string& outputPath,
+                       std::size_t targetTriangles, double textureScale,
+                       OSGExtractMetadata* metadata, std::string* errorMessage = nullptr);
 
 } // namespace scially
 

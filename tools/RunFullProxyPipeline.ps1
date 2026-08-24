@@ -34,6 +34,13 @@ while (($running | Where-Object { -not $_.HasExited }).Count -gt 0) { Start-Slee
 $completed = @(Get-ChildItem (Join-Path $OutputRoot 'Tiles') -Directory -ErrorAction SilentlyContinue | Where-Object { Test-Path (Join-Path $_.FullName 'content-report.json') }).Count
 Log "conversion-finished completed_tiles=$completed expected_tiles=$($tiles.Count)"
 if ($completed -gt 0) {
+    $middleOut = Join-Path $logs 'middle-lod.out.log'
+    $middleErr = Join-Path $logs 'middle-lod.err.log'
+    Log "middle-lod-start completed_tiles=$completed"
+    $middle = Start-Process -FilePath $runner -WorkingDirectory $release -WindowStyle Hidden -Wait -PassThru `
+        -RedirectStandardOutput $middleOut -RedirectStandardError $middleErr `
+        -ArgumentList @('--input',$InputRoot,'--output',$OutputRoot,'--build-middle-lods','--middle-max-level','19')
+    if ($middle.ExitCode -ne 0) { Log "middle-lod-partial exit_code=$($middle.ExitCode); continuing-to-top-pyramid" }
     $topOut = Join-Path $logs 'top-model.out.log'
     $topErr = Join-Path $logs 'top-model.err.log'
     Log "model-pyramid-start completed_tiles=$completed expected_tiles=$($tiles.Count)"

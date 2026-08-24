@@ -174,6 +174,16 @@ COMPLETED=$(find "$OUTPUT/Tiles" -mindepth 2 -maxdepth 2 -name content-report.js
   exit 1
 }
 
+middle_args=(--input "$INPUT" --output "$OUTPUT" --build-middle-lods --middle-max-level 19)
+log "middle-lod-start completed_tiles=$COMPLETED"
+if [[ "$RUNTIME" == "none" ]]; then
+  if ! "$RUNNER" "${middle_args[@]}" 2>&1 | tee -a "$LOG_FILE"; then log "middle-lod-partial; continuing-to-top-pyramid"; fi
+elif [[ -n "$WINE_PREFIX" ]]; then
+  if ! WINEPREFIX="$WINE_PREFIX" WINEDEBUG=-all "$RUNTIME" "$RUNNER" "${middle_args[@]}" 2>&1 | tee -a "$LOG_FILE"; then log "middle-lod-partial; continuing-to-top-pyramid"; fi
+else
+  if ! WINEDEBUG=-all "$RUNTIME" "$RUNNER" "${middle_args[@]}" 2>&1 | tee -a "$LOG_FILE"; then log "middle-lod-partial; continuing-to-top-pyramid"; fi
+fi
+
 top_args=(--input "$INPUT" --output "$OUTPUT" --build-top-pyramid)
 [[ -n "$PROFILE" ]] && top_args+=(--profile "$PROFILE")
 log "model-pyramid-start completed_tiles=$COMPLETED failed_tiles=$((EXPECTED - COMPLETED)) expected_tiles=$EXPECTED"
