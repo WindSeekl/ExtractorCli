@@ -43,7 +43,7 @@ constexpr std::uintmax_t GROUP_BYTE_BUDGET = 32ULL * 1024ULL * 1024ULL;
 constexpr double MIDDLE_GEOMETRIC_ERROR = 2.0;
 // Bump this whenever the on-disk tile profile changes.  It prevents a resume
 // run from accepting files emitted by the accidental full-texture build.
-constexpr const char* RUNNER_VERSION = "native-full-proxy-v42-indexed-jpeg";
+constexpr const char* RUNNER_VERSION = "native-full-proxy-v43-georef-lod";
 constexpr int GL_REPEAT_VALUE = 10497;
 constexpr int GL_MIRRORED_REPEAT_VALUE = 33648;
 constexpr int GL_CLAMP_TO_EDGE_VALUE = 33071;
@@ -311,32 +311,17 @@ bool boxFromJson(const json& value, osg::BoundingBoxd& box) {
     }
 }
 
-bool isExternalTilesetUri(const std::string& uri) {
-    return fs::path(uri).extension() == ".json";
-}
-
-int topTreeHeight(const json& node) {
-    int height = 0;
-    if (node.contains("children") && node["children"].is_array()) {
-        for (const auto& child : node["children"]) height = std::max(height, 1 + topTreeHeight(child));
-    }
-    return height;
-}
-
-void applyTopErrors(json& node, double externalError, double rootError, int maximumHeight) {
-    const std::string uri = node.value("content", json::object()).value("uri", "");
-    const bool externalTile = isExternalTilesetUri(uri);
-    const int height = topTreeHeight(node);
-    const double fraction = maximumHeight > 0
-        ? static_cast<double>(height) / static_cast<double>(maximumHeight) : 0.0;
-    const double error = externalTile ? externalError
-        : externalError + (rootError - externalError) * fraction;
-    node["geometricError"] = error;
+void applyTopErrors(json& node, double rootError, int depth = 0) {
+    const bool hasChildren = node.contains("children") && node["children"].is_array()
+        && !node["children"].empty();
+    // Keep every parent coarser than its descendants and make the external
+    // Tile leaves exact. This prevents a camera move from selecting a child
+    // branch whose error is larger than the parent and then culling the branch.
+    node["geometricError"] = hasChildren
+        ? rootError / std::pow(2.0, static_cast<double>(depth)) : 0.0;
     node["refine"] = "REPLACE";
-    if (node.contains("children") && node["children"].is_array()) {
-        for (auto& child : node["children"]) {
-            applyTopErrors(child, externalError, rootError, maximumHeight);
-        }
+    if (hasChildren) {
+        for (auto& child : node["children"]) applyTopErrors(child, rootError, depth + 1);
     }
 }
 
@@ -461,11 +446,13 @@ bool validateTopTree(const json& node, const fs::path& output, std::string& erro
 bool buildTopModelPyramid(const fs::path& input, const fs::path& output, const fs::path& profilePath,
                           std::size_t targetTriangles, double textureScale, std::string& error) {
     json profile = {
-        {"transform", {-0.931010858005, -0.364991482472, 0, 0,
-                       0.186305031609, -0.475222068619, 0.859915356704, 0,
-                       -0.313861780844, 0.800590534056, 0.510436655526, 0,
-                       -2003601.5318628252, 5110735.101672168, 3236664.3740257598, 1}},
-        {"gltfUpAxis", "Z"}, {"rootGeometricError", 28.0}, {"externalGeometricError", 6.0}
+        // EPSG:4546 dataset frame at the recorded local origin. A profile
+        // passed by the caller still overrides this default transform.
+        {"transform", {-0.931239303974098, -0.364408230881024, 0, 0,
+                       0.185430414550042, -0.473864406859646, 0.860853114806095, 0,
+                       -0.313701960614908, 0.801660255455962, 0.508853529739791, 0,
+                       -2002610.98584237, 5117639.78568202, 3226674.11103523, 1}},
+        {"gltfUpAxis", "Z"}, {"rootGeometricError", 4096.0}, {"externalGeometricError", 6.0}
     };
     if (!profilePath.empty()) {
         json overrideProfile;
@@ -643,9 +630,9 @@ bool buildTopModelPyramid(const fs::path& input, const fs::path& output, const f
     if (!boxFromJson(root.value("boundingVolume", json::object()).value("box", json::array()), rootBounds)) {
         error = "Invalid model-pyramid root bounds"; return false;
     }
-    const double rootError = std::max({externalError, profile.value("rootGeometricError", 28.0),
+    const double rootError = std::max({externalError, profile.value("rootGeometricError", 4096.0),
                                       (rootBounds._max - rootBounds._min).length() / 64.0});
-    applyTopErrors(root, externalError, rootError, topTreeHeight(root));
+    applyTopErrors(root, rootError);
     root["geometricError"] = rootError;
     root["transform"] = transform;
     const std::string rootContent = root.value("content", json::object()).value("uri", "");
