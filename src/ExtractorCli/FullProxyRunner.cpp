@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <climits>
 #include <cmath>
@@ -154,6 +155,7 @@ bool hasValidBoundingBox(const OSGExtractMetadata& metadata) {
 }
 
 constexpr int TOP_PROXY_TEXTURE_EDGE = 1024;
+constexpr int TOP_PROXY_HEIGHT_EDGE = 128;
 
 float clampTextureCoordinate(float value, int wrapMode) {
     if (wrapMode == GL_REPEAT_VALUE) return value - std::floor(value);
@@ -241,16 +243,73 @@ bool buildTopRasterProxy(const std::vector<std::string>& sourcePaths, const OSGE
     if (std::none_of(texture.alpha.begin(), texture.alpha.end(), [](unsigned char value) { return value != 0; })) {
         error = "Top raster proxy received no textured samples"; return false;
     }
+    // Seal no-data pixels before publishing the overview. Leaving alpha=0 at
+    // isolated raster samples makes tiny triangular holes visible in the far
+    // model even though the detailed model is complete.
+    for (int y = 0; y < TOP_PROXY_TEXTURE_EDGE; ++y) {
+        for (int x = 0; x < TOP_PROXY_TEXTURE_EDGE; ++x) {
+            const std::size_t pixel = static_cast<std::size_t>(y) * TOP_PROXY_TEXTURE_EDGE + x;
+            if (texture.alpha[pixel] != 0) continue;
+            const std::size_t left = x > 0 ? pixel - 1 : pixel;
+            const std::size_t above = y > 0 ? pixel - TOP_PROXY_TEXTURE_EDGE : pixel;
+            if (texture.alpha[left] != 0) {
+                std::memcpy(texture.data.data() + pixel * 3, texture.data.data() + left * 3, 3);
+                texture.alpha[pixel] = texture.alpha[left];
+            } else if (texture.alpha[above] != 0) {
+                std::memcpy(texture.data.data() + pixel * 3, texture.data.data() + above * 3, 3);
+                texture.alpha[pixel] = texture.alpha[above];
+            }
+        }
+    }
+    for (int y = TOP_PROXY_TEXTURE_EDGE - 1; y >= 0; --y) {
+        for (int x = TOP_PROXY_TEXTURE_EDGE - 1; x >= 0; --x) {
+            const std::size_t pixel = static_cast<std::size_t>(y) * TOP_PROXY_TEXTURE_EDGE + x;
+            if (texture.alpha[pixel] != 0) continue;
+            const std::size_t right = x + 1 < TOP_PROXY_TEXTURE_EDGE ? pixel + 1 : pixel;
+            const std::size_t below = y + 1 < TOP_PROXY_TEXTURE_EDGE ? pixel + TOP_PROXY_TEXTURE_EDGE : pixel;
+            if (texture.alpha[right] != 0) {
+                std::memcpy(texture.data.data() + pixel * 3, texture.data.data() + right * 3, 3);
+                texture.alpha[pixel] = texture.alpha[right];
+            } else if (texture.alpha[below] != 0) {
+                std::memcpy(texture.data.data() + pixel * 3, texture.data.data() + below * 3, 3);
+                texture.alpha[pixel] = texture.alpha[below];
+            }
+        }
+    }
+    std::fill(texture.alpha.begin(), texture.alpha.end(), static_cast<unsigned char>(255));
+
     CesiumMesh plane;
-    const float z = static_cast<float>(metadata.boundingBox.zMin() - origin.z());
     const float x0 = static_cast<float>(minX - origin.x()), x1 = static_cast<float>(maxX - origin.x());
     const float y0 = static_cast<float>(minY - origin.y()), y1 = static_cast<float>(maxY - origin.y());
-    plane.vertex = {{x0, y0, z}, {x1, y0, z}, {x1, y1, z}, {x0, y1, z}};
-    plane.normals.assign(4, osg::Vec3f(0.0f, 0.0f, 1.0f));
-    plane.texcoords = {{0.0f, 0.0f}, {1.0f, 0.0f}, {1.0f, 1.0f}, {0.0f, 1.0f}};
-    plane.indices = {0, 1, 2, 0, 2, 3};
+    const int gridEdge = TOP_PROXY_HEIGHT_EDGE;
+    const int gridWidth = gridEdge + 1;
+    plane.vertex.reserve(static_cast<std::size_t>(gridWidth) * gridWidth);
+    plane.normals.reserve(static_cast<std::size_t>(gridWidth) * gridWidth);
+    plane.texcoords.reserve(static_cast<std::size_t>(gridWidth) * gridWidth);
+    for (int gy = 0; gy <= gridEdge; ++gy) {
+        for (int gx = 0; gx <= gridEdge; ++gx) {
+            const int px = std::min(TOP_PROXY_TEXTURE_EDGE - 1,
+                static_cast<int>(std::round(static_cast<double>(gx) * (TOP_PROXY_TEXTURE_EDGE - 1) / gridEdge)));
+            const int py = std::min(TOP_PROXY_TEXTURE_EDGE - 1,
+                static_cast<int>(std::round(static_cast<double>(gy) * (TOP_PROXY_TEXTURE_EDGE - 1) / gridEdge)));
+            float sampledZ = depth[static_cast<std::size_t>(py) * TOP_PROXY_TEXTURE_EDGE + px];
+            if (!std::isfinite(sampledZ)) sampledZ = static_cast<float>(metadata.boundingBox.zMin());
+            const float u = static_cast<float>(gx) / gridEdge;
+            const float v = static_cast<float>(gy) / gridEdge;
+            plane.vertex.push_back({x0 + (x1 - x0) * u, y0 + (y1 - y0) * v,
+                                    sampledZ - static_cast<float>(origin.z())});
+            plane.normals.push_back({0.0f, 0.0f, 1.0f});
+            plane.texcoords.push_back({u, v});
+        }
+    }
+    for (int gy = 0; gy < gridEdge; ++gy) for (int gx = 0; gx < gridEdge; ++gx) {
+        const std::uint32_t a = static_cast<std::uint32_t>(gy * gridWidth + gx);
+        const std::uint32_t b = a + 1;
+        const std::uint32_t d = static_cast<std::uint32_t>((gy + 1) * gridWidth + gx);
+        const std::uint32_t c = d + 1;
+        plane.indices.insert(plane.indices.end(), {a, b, c, a, c, d});
+    }
     plane.material.baseColorTexture = std::move(texture);
-    plane.material.alphaCutoff = 0.01f;
     proxy.meshes = {std::move(plane)};
     return true;
 }
@@ -292,6 +351,111 @@ bool readJsonFile(const fs::path& path, json& value) {
     }
 }
 
+std::string xmlTagValue(const std::string& xml, const char* tag) {
+    const std::string open = std::string("<") + tag + ">";
+    const std::string close = std::string("</") + tag + ">";
+    const auto begin = xml.find(open);
+    if (begin == std::string::npos) return {};
+    const auto end = xml.find(close, begin + open.size());
+    if (end == std::string::npos || end <= begin + open.size()) return {};
+    return xml.substr(begin + open.size(), end - begin - open.size());
+}
+
+bool buildDynamicRootTransform(const fs::path& input, const osg::Vec3d& localOrigin,
+                               json& transform, std::string& error) {
+    std::ifstream metadataStream(input / "metadata.xml");
+    if (!metadataStream) {
+        error = "Missing geospatial metadata.xml: " + toUtf8Path(input / "metadata.xml");
+        return false;
+    }
+    const std::string metadata((std::istreambuf_iterator<char>(metadataStream)), std::istreambuf_iterator<char>());
+    const std::string srs = xmlTagValue(metadata, "SRS");
+    const std::string originText = xmlTagValue(metadata, "SRSOrigin");
+    std::vector<double> srsOrigin;
+    std::stringstream originStream(originText);
+    std::string part;
+    try {
+        while (std::getline(originStream, part, ',')) {
+            if (!part.empty()) srsOrigin.push_back(std::stod(part));
+        }
+    } catch (const std::exception&) {
+        srsOrigin.clear();
+    }
+    if (srsOrigin.size() < 2) {
+        error = "Invalid SRSOrigin in metadata.xml";
+        return false;
+    }
+
+    std::string normalizedSrs;
+    for (const unsigned char character : srs) {
+        if (!std::isspace(character)) normalizedSrs.push_back(static_cast<char>(std::toupper(character)));
+    }
+    double centralMeridian = 0.0;
+    double falseNorthing = 0.0;
+    if (normalizedSrs.find("4546") != std::string::npos) {
+        // The producer labels this frame EPSG:4546 but uses the 111E CM.
+        centralMeridian = 111.0;
+    } else if (normalizedSrs.find("4547") != std::string::npos) {
+        centralMeridian = 113.37;
+        falseNorthing = 90.0;
+    } else {
+        error = "Unsupported SRS for dynamic root transform: " + srs;
+        return false;
+    }
+
+    const double a = 6378137.0;
+    const double flattening = 1.0 / 298.257222101;
+    const double e2 = 2.0 * flattening - flattening * flattening;
+    const double ep2 = e2 / (1.0 - e2);
+    constexpr double pi = 3.141592653589793238462643383279502884;
+    centralMeridian *= pi / 180.0;
+    const double easting = srsOrigin[0] + localOrigin.x();
+    const double northing = srsOrigin[1] + localOrigin.y();
+    const double height = (srsOrigin.size() > 2 ? srsOrigin[2] : 0.0) + localOrigin.z();
+    const double x = easting - 500000.0;
+    const double y = northing - falseNorthing;
+    const double m = y;
+    const double mu = m / (a * (1.0 - e2 / 4.0 - 3.0 * e2 * e2 / 64.0 - 5.0 * e2 * e2 * e2 / 256.0));
+    const double e1 = (1.0 - std::sqrt(1.0 - e2)) / (1.0 + std::sqrt(1.0 - e2));
+    const double j1 = 3.0 * e1 / 2.0 - 27.0 * std::pow(e1, 3.0) / 32.0;
+    const double j2 = 21.0 * e1 * e1 / 16.0 - 55.0 * std::pow(e1, 4.0) / 32.0;
+    const double j3 = 151.0 * std::pow(e1, 3.0) / 96.0;
+    const double j4 = 1097.0 * std::pow(e1, 4.0) / 512.0;
+    const double fp = mu + j1 * std::sin(2.0 * mu) + j2 * std::sin(4.0 * mu)
+        + j3 * std::sin(6.0 * mu) + j4 * std::sin(8.0 * mu);
+    const double sinFp = std::sin(fp), cosFp = std::cos(fp), tanFp = std::tan(fp);
+    const double c1 = ep2 * cosFp * cosFp;
+    const double t1 = tanFp * tanFp;
+    const double n1 = a / std::sqrt(1.0 - e2 * sinFp * sinFp);
+    const double r1 = a * (1.0 - e2) / std::pow(1.0 - e2 * sinFp * sinFp, 1.5);
+    const double d = x / n1;
+    const double latitude = fp - (n1 * tanFp / r1) * (
+        d * d / 2.0
+        - (5.0 + 3.0 * t1 + 10.0 * c1 - 4.0 * c1 * c1 - 9.0 * ep2) * std::pow(d, 4.0) / 24.0
+        + (61.0 + 90.0 * t1 + 298.0 * c1 + 45.0 * t1 * t1 - 252.0 * ep2 - 3.0 * c1 * c1)
+            * std::pow(d, 6.0) / 720.0);
+    const double longitude = centralMeridian + (
+        d - (1.0 + 2.0 * t1 + c1) * std::pow(d, 3.0) / 6.0
+        + (5.0 - 2.0 * c1 + 28.0 * t1 - 3.0 * c1 * c1 + 8.0 * ep2 + 24.0 * t1 * t1)
+            * std::pow(d, 5.0) / 120.0) / cosFp;
+
+    // Match JavaOsgbGeoreferencedTilesetWriter's CGCS2000 ECEF conversion.
+    const double ecefE2 = 6.69438002290e-3;
+    const double sinLat = std::sin(latitude), cosLat = std::cos(latitude);
+    const double sinLon = std::sin(longitude), cosLon = std::cos(longitude);
+    const double n = a / std::sqrt(1.0 - ecefE2 * sinLat * sinLat);
+    const double ecefX = (n + height) * cosLat * cosLon;
+    const double ecefY = (n + height) * cosLat * sinLon;
+    const double ecefZ = (n * (1.0 - ecefE2) + height) * sinLat;
+    transform = {
+        -sinLon, cosLon, 0.0, 0.0,
+        -sinLat * cosLon, -sinLat * sinLon, cosLat, 0.0,
+        cosLat * cosLon, cosLat * sinLon, sinLat, 0.0,
+        ecefX, ecefY, ecefZ, 1.0
+    };
+    return true;
+}
+
 json localBoxJson(const osg::BoundingBoxd& box) {
     return {(box.xMin() + box.xMax()) / 2.0, (box.yMin() + box.yMax()) / 2.0,
             (box.zMin() + box.zMax()) / 2.0, (box.xMax() - box.xMin()) / 2.0, 0.0, 0.0,
@@ -311,17 +475,29 @@ bool boxFromJson(const json& value, osg::BoundingBoxd& box) {
     }
 }
 
-void applyTopErrors(json& node, double rootError, int depth = 0) {
-    const bool hasChildren = node.contains("children") && node["children"].is_array()
-        && !node["children"].empty();
-    // Keep every parent coarser than its descendants and make the external
-    // Tile leaves exact. This prevents a camera move from selecting a child
-    // branch whose error is larger than the parent and then culling the branch.
-    node["geometricError"] = hasChildren
-        ? rootError / std::pow(2.0, static_cast<double>(depth)) : 0.0;
+bool isExternalTilesetUri(const std::string& uri) {
+    return fs::path(uri).extension() == ".json";
+}
+
+int topTreeHeight(const json& node) {
+    int height = 0;
+    if (node.contains("children") && node["children"].is_array()) {
+        for (const auto& child : node["children"]) height = std::max(height, 1 + topTreeHeight(child));
+    }
+    return height;
+}
+
+void applyTopErrors(json& node, double externalError, double rootError, int maximumHeight) {
+    const std::string uri = node.value("content", json::object()).value("uri", "");
+    const int height = topTreeHeight(node);
+    const double fraction = maximumHeight > 0
+        ? static_cast<double>(height) / static_cast<double>(maximumHeight) : 0.0;
+    const double error = isExternalTilesetUri(uri) ? externalError
+        : externalError + (rootError - externalError) * fraction;
+    node["geometricError"] = error;
     node["refine"] = "REPLACE";
-    if (hasChildren) {
-        for (auto& child : node["children"]) applyTopErrors(child, rootError, depth + 1);
+    if (node.contains("children") && node["children"].is_array()) {
+        for (auto& child : node["children"]) applyTopErrors(child, externalError, rootError, maximumHeight);
     }
 }
 
@@ -449,23 +625,20 @@ bool validateTopTree(const json& node, const fs::path& output, std::string& erro
 bool buildTopModelPyramid(const fs::path& input, const fs::path& output, const fs::path& profilePath,
                           std::size_t targetTriangles, double textureScale, std::string& error) {
     json profile = {
-        // EPSG:4546 dataset frame at the recorded local origin. A profile
-        // passed by the caller still overrides this default transform.
-        {"transform", {-0.931239303974098, -0.364408230881024, 0, 0,
-                       0.185430414550042, -0.473864406859646, 0.860853114806095, 0,
-                       -0.313701960614908, 0.801660255455962, 0.508853529739791, 0,
-                       -2002610.98584237, 5117639.78568202, 3226674.11103523, 1}},
-        {"gltfUpAxis", "Z"}, {"rootGeometricError", 4096.0}, {"externalGeometricError", 6.0}
+        // Root georeference is derived from metadata.xml and the output's
+        // shared local origin below. A profile transform remains an explicit
+        // escape hatch for callers that intentionally override the dataset.
+        {"gltfUpAxis", "Z"}, {"rootGeometricError", 28.0}, {"externalGeometricError", 6.0}
     };
+    bool explicitTransform = false;
     if (!profilePath.empty()) {
         json overrideProfile;
         if (!readJsonFile(profilePath, overrideProfile) || !overrideProfile.is_object()) {
             error = "Invalid model-pyramid profile: " + toUtf8Path(profilePath); return false;
         }
+        explicitTransform = overrideProfile.contains("transform");
         profile.update(overrideProfile);
     }
-    const auto transform = profile.value("transform", json::array());
-    if (!transform.is_array() || transform.size() != 16) { error = "Profile transform must contain 16 values"; return false; }
     const double externalError = profile.value("externalGeometricError", 6.0);
 
     const auto buildTicks = std::chrono::duration_cast<std::chrono::microseconds>(
@@ -489,6 +662,7 @@ bool buildTopModelPyramid(const fs::path& input, const fs::path& output, const f
     }
 
     std::vector<TopNode> nodes;
+    std::vector<std::string> overviewSources;
     std::set<std::string> successfulTiles;
     json failures = json::array();
     std::size_t sourceTileCount = 0;
@@ -563,6 +737,7 @@ bool buildTopModelPyramid(const fs::path& input, const fs::path& output, const f
             if (!stream) { error = "Failed to stage external tileset: " + toUtf8Path(stagedExternal); return false; }
         }
         std::vector<fs::path> proxies{leafProxy};
+        overviewSources.push_back(toUtf8Path(leafProxy));
         const std::string externalUri = "TopModels/" + buildId + "/External/" + name + ".json";
         json tree = {{"boundingVolume", {{"box", localBoxJson(bounds)}}}, {"geometricError", 0.0},
                      {"refine", "REPLACE"}, {"content", {{"uri", externalUri}}}};
@@ -576,6 +751,18 @@ bool buildTopModelPyramid(const fs::path& input, const fs::path& output, const f
         }
     }
     if (nodes.empty()) { error = "No successful Tile outputs were found"; return false; }
+    json transform = profile.value("transform", json::array());
+    if (!explicitTransform) {
+        if (!hasOrigin) {
+            error = "No shared local origin found for dynamic root transform";
+            return false;
+        }
+        if (!buildDynamicRootTransform(input, origin, transform, error)) return false;
+    }
+    if (!transform.is_array() || transform.size() != 16) {
+        error = "Profile transform must contain 16 values";
+        return false;
+    }
     for (auto& node : nodes) { node.x -= minimumX; node.y -= minimumY; }
     std::size_t modelCount = 0;
     int level = 0;
@@ -633,11 +820,29 @@ bool buildTopModelPyramid(const fs::path& input, const fs::path& output, const f
     if (!boxFromJson(root.value("boundingVolume", json::object()).value("box", json::array()), rootBounds)) {
         error = "Invalid model-pyramid root bounds"; return false;
     }
-    const double rootError = std::max({externalError, profile.value("rootGeometricError", 4096.0),
+    const double rootError = std::max({externalError, profile.value("rootGeometricError", 28.0),
                                       (rootBounds._max - rootBounds._min).length() / 64.0});
-    applyTopErrors(root, rootError);
+    applyTopErrors(root, externalError, rootError, topTreeHeight(root));
     root["geometricError"] = rootError;
     root["transform"] = transform;
+    bool hasRootOverview = false;
+    std::string previousRootContent;
+    fs::path rootProxyForCleanup;
+    if (sourceTileCount > 1 && !nodes[0].proxies.empty() && !overviewSources.empty()) {
+        const fs::path rootProxy = nodes[0].proxies.front();
+        rootProxyForCleanup = rootProxy;
+        previousRootContent = root.value("content", json::object()).value("uri", "");
+        OSGExtractResult ignoredRootProxy;
+        OSGExtractMetadata overviewMetadata;
+        if (!ReadExtractBinary(toUtf8Path(rootProxy), ignoredRootProxy, &overviewMetadata, &error)) return false;
+        OSGExtractResult overview;
+        if (!buildTopRasterProxy({toUtf8Path(rootProxy)}, overviewMetadata, origin, overview, error)) return false;
+        const fs::path overviewB3dm = topBuildDir / "RootProxyGrid.b3dm";
+        if (!WriteExtractB3dm(overview, toUtf8Path(overviewB3dm), nullptr, &error)) return false;
+        root["content"] = {{"uri", "TopModels/" + buildId + "/RootProxyGrid.b3dm"}};
+        hasRootOverview = true;
+        ++modelCount;
+    }
     const std::string rootContent = root.value("content", json::object()).value("uri", "");
     if (sourceTileCount > 1 && (rootContent.rfind("TopModels/" + buildId + "/", 0) != 0
             || fs::path(rootContent).extension() != ".b3dm")) {
@@ -646,6 +851,12 @@ bool buildTopModelPyramid(const fs::path& input, const fs::path& output, const f
     }
     std::string validationError;
     if (!validateTopTree(root, output, validationError)) { error = validationError; return false; }
+    if (hasRootOverview) {
+        if (previousRootContent.rfind("TopModels/" + buildId + "/", 0) == 0) {
+            fs::remove(output / fs::path(previousRootContent));
+        }
+        if (!rootProxyForCleanup.empty()) fs::remove(rootProxyForCleanup);
+    }
     const json tileset = {{"asset", {{"version", "1.0"}, {"gltfUpAxis", profile.value("gltfUpAxis", "Z")},
                                       {"tilesetVersion", "full-proxy-model-pyramid-v1"}}},
                           {"geometricError", rootError}, {"root", root}};
@@ -671,7 +882,7 @@ bool buildTopModelPyramid(const fs::path& input, const fs::path& output, const f
                          {"entry", toUtf8Path(targetTileset)}};
     std::ofstream(output / "model-pyramid-report.json") << report.dump(2);
     std::ofstream(output / "publication-validation.json") << json{{"valid", true}, {"modelCount", modelCount},
-        {"partial", !failures.empty()}, {"rootRefine", "REPLACE"}, {"usesOverview", false},
+        {"partial", !failures.empty()}, {"rootRefine", "REPLACE"}, {"usesOverview", hasRootOverview},
         {"buildId", buildId}, {"rootGeometricError", rootError}}.dump(2);
     std::cout << "modelPyramidModels=" << modelCount << " partial=" << (!failures.empty()) << std::endl;
     return true;
