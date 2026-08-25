@@ -534,6 +534,67 @@ bool validateProxy(const fs::path& path, std::string& error) {
     return true;
 }
 
+bool sanitizeProxyBinary(const fs::path& path, std::string& error) {
+    if (!fs::is_regular_file(path) || fs::file_size(path) == 0) {
+        error = "Proxy is missing or empty: " + toUtf8Path(path);
+        return false;
+    }
+    OSGExtractResult result;
+    OSGExtractMetadata metadata;
+    if (!ReadExtractBinary(toUtf8Path(path), result, &metadata, &error)) return false;
+    if (metadata.triangleCount == 0 || !hasValidBoundingBox(metadata)) {
+        error = "Proxy has no usable model geometry: " + toUtf8Path(path);
+        return false;
+    }
+
+    constexpr unsigned char PROXY_HOLE_THRESHOLD = 8;
+    bool changed = false;
+    for (auto& mesh : result.meshes) {
+        if (!mesh.material.baseColorTexture) continue;
+        auto& texture = *mesh.material.baseColorTexture;
+        if (texture.width <= 0 || texture.height <= 0
+                || texture.data.size() != static_cast<std::size_t>(texture.width * texture.height * 3)) continue;
+        const std::size_t pixels = static_cast<std::size_t>(texture.width) * texture.height;
+        const auto isHole = [&texture, PROXY_HOLE_THRESHOLD](std::size_t pixel) {
+            const std::size_t offset = pixel * 3;
+            return texture.data[offset] <= PROXY_HOLE_THRESHOLD
+                && texture.data[offset + 1] <= PROXY_HOLE_THRESHOLD
+                && texture.data[offset + 2] <= PROXY_HOLE_THRESHOLD
+                && (texture.alpha.empty() || texture.alpha[pixel] != 0);
+        };
+        std::vector<std::size_t> queue;
+        queue.reserve(pixels);
+        for (std::size_t pixel = 0; pixel < pixels; ++pixel) if (!isHole(pixel)) queue.push_back(pixel);
+        std::size_t head = 0;
+        while (head < queue.size()) {
+            const std::size_t pixel = queue[head++];
+            const int x = static_cast<int>(pixel % texture.width);
+            const int y = static_cast<int>(pixel / texture.width);
+            const std::size_t neighbors[4] = {
+                x > 0 ? pixel - 1 : pixel,
+                x + 1 < texture.width ? pixel + 1 : pixel,
+                y > 0 ? pixel - texture.width : pixel,
+                y + 1 < texture.height ? pixel + texture.width : pixel};
+            for (const std::size_t neighbor : neighbors) {
+                if (neighbor == pixel || !isHole(neighbor)) continue;
+                for (int channel = 0; channel < 3; ++channel) {
+                    texture.data[neighbor * 3 + channel] = texture.data[pixel * 3 + channel];
+                }
+                if (!texture.alpha.empty()) texture.alpha[neighbor] = texture.alpha[pixel];
+                queue.push_back(neighbor);
+                changed = true;
+            }
+        }
+    }
+    if (!changed) return true;
+    const fs::path staged = path.string() + ".sanitize.tmp";
+    if (!WriteExtractBinary(result, toUtf8Path(staged), nullptr, &error)) {
+        fs::remove(staged);
+        return false;
+    }
+    return replaceFileAtomically(staged, path, error);
+}
+
 bool stageExternalNode(json& node, const fs::path& sourceDirectory,
                        const std::string& uriPrefix, std::string& error) {
     node["refine"] = "REPLACE";
@@ -692,7 +753,7 @@ bool buildTopModelPyramid(const fs::path& input, const fs::path& output, const f
         minimumX = std::min(minimumX, gridX); minimumY = std::min(minimumY, gridY);
         const fs::path leafProxy = leavesDir / (name + ".proxybin");
         std::string proxyError;
-        if (!validateProxy(leafProxy, proxyError)) {
+        if (!sanitizeProxyBinary(leafProxy, proxyError)) {
             const fs::path source = input / "Data" / name / (name + ".osgb");
             const fs::path temporary = rehydrateDir / name;
             const fs::path stagedProxy = temporary / "parent.proxybin";

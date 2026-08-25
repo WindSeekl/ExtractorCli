@@ -119,6 +119,50 @@ void scaleProxyTextures(OSGExtractResult& result, double scale) {
     }
 }
 
+void fillProxyTextureHoles(CesiumTexture& texture) {
+    if (texture.width <= 0 || texture.height <= 0
+            || texture.data.size() != static_cast<std::size_t>(texture.width * texture.height * 3)) return;
+    const std::size_t pixels = static_cast<std::size_t>(texture.width) * texture.height;
+    const auto isBlackHole = [&texture](std::size_t pixel) {
+        const std::size_t offset = pixel * 3;
+        constexpr unsigned char PROXY_HOLE_THRESHOLD = 8;
+        if (texture.data[offset] > PROXY_HOLE_THRESHOLD
+                || texture.data[offset + 1] > PROXY_HOLE_THRESHOLD
+                || texture.data[offset + 2] > PROXY_HOLE_THRESHOLD) return false;
+        return texture.alpha.empty() || texture.alpha[pixel] != 0;
+    };
+    std::vector<std::size_t> queue;
+    queue.reserve(pixels);
+    for (std::size_t pixel = 0; pixel < pixels; ++pixel) {
+        if (!isBlackHole(pixel)) queue.push_back(pixel);
+    }
+    std::size_t head = 0;
+    while (head < queue.size()) {
+        const std::size_t pixel = queue[head++];
+        const int x = static_cast<int>(pixel % texture.width);
+        const int y = static_cast<int>(pixel / texture.width);
+        const std::size_t neighbors[4] = {
+            x > 0 ? pixel - 1 : pixel,
+            x + 1 < texture.width ? pixel + 1 : pixel,
+            y > 0 ? pixel - texture.width : pixel,
+            y + 1 < texture.height ? pixel + texture.width : pixel};
+        for (const std::size_t neighbor : neighbors) {
+            if (neighbor == pixel || !isBlackHole(neighbor)) continue;
+            for (int channel = 0; channel < 3; ++channel) {
+                texture.data[neighbor * 3 + channel] = texture.data[pixel * 3 + channel];
+            }
+            if (!texture.alpha.empty()) texture.alpha[neighbor] = texture.alpha[pixel];
+            queue.push_back(neighbor);
+        }
+    }
+}
+
+void fillProxyTextureHoles(OSGExtractResult& result) {
+    for (auto& mesh : result.meshes) {
+        if (mesh.material.baseColorTexture) fillProxyTextureHoles(*mesh.material.baseColorTexture);
+    }
+}
+
 bool writeGroup(const json& request, json& response, std::string& errorMessage) {
     const auto inputs = requestPaths(request.value("inputs", json::array()));
     const auto full = request.value("full", json::object());
@@ -144,6 +188,7 @@ bool writeGroup(const json& request, json& response, std::string& errorMessage) 
     const std::size_t targetTriangles = proxy.value("targetTriangles", 0ULL);
     if (!ExtractOSGBsAsFullAndProxy(inputs, simplifyRatio, targetTriangles, options, fullResult, proxyResult, &errorMessage)) return false;
     scaleProxyTextures(proxyResult, textureScale);
+    fillProxyTextureHoles(proxyResult);
     const auto decodedAt = std::chrono::steady_clock::now();
     // Java's georeferenced tileset applies a single root ENU transform whose
     // origin is the union center of the source tile. Keep MeshBin coordinates
