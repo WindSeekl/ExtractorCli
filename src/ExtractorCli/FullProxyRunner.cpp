@@ -43,7 +43,7 @@ constexpr std::uintmax_t GROUP_BYTE_BUDGET = 32ULL * 1024ULL * 1024ULL;
 constexpr double MIDDLE_GEOMETRIC_ERROR = 2.0;
 // Bump this whenever the on-disk tile profile changes.  It prevents a resume
 // run from accepting files emitted by the accidental full-texture build.
-constexpr const char* RUNNER_VERSION = "native-full-proxy-v43-georef-lod";
+constexpr const char* RUNNER_VERSION = "native-full-proxy-v44-minimal-proxy";
 constexpr int GL_REPEAT_VALUE = 10497;
 constexpr int GL_MIRRORED_REPEAT_VALUE = 33648;
 constexpr int GL_CLAMP_TO_EDGE_VALUE = 33071;
@@ -350,7 +350,10 @@ bool validateProxy(const fs::path& path, std::string& error) {
     OSGExtractResult result;
     OSGExtractMetadata metadata;
     if (!ReadExtractBinary(toUtf8Path(path), result, &metadata, &error)) return false;
-    if (metadata.triangleCount <= 2 || !hasValidBoundingBox(metadata)) {
+    // A coarse parent proxy can legitimately be a single quad (2 triangles).
+    // Reject only empty/invalid geometry; the bridge already uses the same
+    // non-zero triangle rule when deciding whether a proxy can be published.
+    if (metadata.triangleCount == 0 || !hasValidBoundingBox(metadata)) {
         error = "Proxy has no usable model geometry: " + toUtf8Path(path);
         return false;
     }
@@ -744,7 +747,7 @@ bool buildMiddleLods(const fs::path& input, const fs::path& output, const std::s
         OSGExtractResult ignored;
         OSGExtractMetadata metadata;
         if (!writeGroup(request, response, middleError) || !ReadExtractBinary(toUtf8Path(middleFull), ignored, &metadata, &middleError)
-                || metadata.triangleCount <= 2 || !hasValidBoundingBox(metadata)) {
+                || metadata.triangleCount == 0 || !hasValidBoundingBox(metadata)) {
             fs::remove(middleB3dm);
             fs::remove_all(work);
             failed.push_back({{"tile", tileName}, {"reason", middleError.empty()
