@@ -243,37 +243,35 @@ bool buildTopRasterProxy(const std::vector<std::string>& sourcePaths, const OSGE
     if (std::none_of(texture.alpha.begin(), texture.alpha.end(), [](unsigned char value) { return value != 0; })) {
         error = "Top raster proxy received no textured samples"; return false;
     }
-    // Seal no-data pixels before publishing the overview. Leaving alpha=0 at
-    // isolated raster samples makes tiny triangular holes visible in the far
-    // model even though the detailed model is complete.
-    for (int y = 0; y < TOP_PROXY_TEXTURE_EDGE; ++y) {
-        for (int x = 0; x < TOP_PROXY_TEXTURE_EDGE; ++x) {
-            const std::size_t pixel = static_cast<std::size_t>(y) * TOP_PROXY_TEXTURE_EDGE + x;
-            if (texture.alpha[pixel] != 0) continue;
-            const std::size_t left = x > 0 ? pixel - 1 : pixel;
-            const std::size_t above = y > 0 ? pixel - TOP_PROXY_TEXTURE_EDGE : pixel;
-            if (texture.alpha[left] != 0) {
-                std::memcpy(texture.data.data() + pixel * 3, texture.data.data() + left * 3, 3);
-                texture.alpha[pixel] = texture.alpha[left];
-            } else if (texture.alpha[above] != 0) {
-                std::memcpy(texture.data.data() + pixel * 3, texture.data.data() + above * 3, 3);
-                texture.alpha[pixel] = texture.alpha[above];
-            }
+    // Seal no-data pixels before publishing the overview. Color-only filling
+    // is not enough: an unfilled depth sample would still fall back to zMin
+    // when the 129x129 height grid is built, creating a thin, dark triangle.
+    // Propagate the nearest valid raster sample to both the color and depth
+    // buffers so the overview remains a continuous surface.
+    std::vector<std::size_t> fillQueue;
+    fillQueue.reserve(pixels);
+    for (std::size_t pixel = 0; pixel < pixels; ++pixel) {
+        if (std::isfinite(depth[pixel])) {
+            texture.alpha[pixel] = 255;
+            fillQueue.push_back(pixel);
         }
     }
-    for (int y = TOP_PROXY_TEXTURE_EDGE - 1; y >= 0; --y) {
-        for (int x = TOP_PROXY_TEXTURE_EDGE - 1; x >= 0; --x) {
-            const std::size_t pixel = static_cast<std::size_t>(y) * TOP_PROXY_TEXTURE_EDGE + x;
-            if (texture.alpha[pixel] != 0) continue;
-            const std::size_t right = x + 1 < TOP_PROXY_TEXTURE_EDGE ? pixel + 1 : pixel;
-            const std::size_t below = y + 1 < TOP_PROXY_TEXTURE_EDGE ? pixel + TOP_PROXY_TEXTURE_EDGE : pixel;
-            if (texture.alpha[right] != 0) {
-                std::memcpy(texture.data.data() + pixel * 3, texture.data.data() + right * 3, 3);
-                texture.alpha[pixel] = texture.alpha[right];
-            } else if (texture.alpha[below] != 0) {
-                std::memcpy(texture.data.data() + pixel * 3, texture.data.data() + below * 3, 3);
-                texture.alpha[pixel] = texture.alpha[below];
-            }
+    std::size_t queueHead = 0;
+    while (queueHead < fillQueue.size()) {
+        const std::size_t pixel = fillQueue[queueHead++];
+        const int x = static_cast<int>(pixel % TOP_PROXY_TEXTURE_EDGE);
+        const int y = static_cast<int>(pixel / TOP_PROXY_TEXTURE_EDGE);
+        const std::size_t neighbors[4] = {
+            x > 0 ? pixel - 1 : pixel,
+            x + 1 < TOP_PROXY_TEXTURE_EDGE ? pixel + 1 : pixel,
+            y > 0 ? pixel - TOP_PROXY_TEXTURE_EDGE : pixel,
+            y + 1 < TOP_PROXY_TEXTURE_EDGE ? pixel + TOP_PROXY_TEXTURE_EDGE : pixel};
+        for (const std::size_t neighbor : neighbors) {
+            if (neighbor == pixel || std::isfinite(depth[neighbor])) continue;
+            depth[neighbor] = depth[pixel];
+            std::memcpy(texture.data.data() + neighbor * 3, texture.data.data() + pixel * 3, 3);
+            texture.alpha[neighbor] = 255;
+            fillQueue.push_back(neighbor);
         }
     }
     std::fill(texture.alpha.begin(), texture.alpha.end(), static_cast<unsigned char>(255));
