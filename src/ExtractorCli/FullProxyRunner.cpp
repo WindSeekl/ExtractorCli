@@ -832,9 +832,10 @@ bool buildTopModelPyramid(const fs::path& input, const fs::path& output, const f
         const fs::path rootProxy = nodes[0].proxies.front();
         rootProxyForCleanup = rootProxy;
         previousRootContent = root.value("content", json::object()).value("uri", "");
-        OSGExtractResult ignoredRootProxy;
         OSGExtractMetadata overviewMetadata;
-        if (!ReadExtractBinary(toUtf8Path(rootProxy), ignoredRootProxy, &overviewMetadata, &error)) return false;
+        overviewMetadata.boundingBox.set(rootBounds.xMin() + origin.x(), rootBounds.yMin() + origin.y(),
+                                        rootBounds.zMin() + origin.z(), rootBounds.xMax() + origin.x(),
+                                        rootBounds.yMax() + origin.y(), rootBounds.zMax() + origin.z());
         OSGExtractResult overview;
         if (!buildTopRasterProxy({toUtf8Path(rootProxy)}, overviewMetadata, origin, overview, error)) return false;
         const fs::path overviewB3dm = topBuildDir / "RootProxyGrid.b3dm";
