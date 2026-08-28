@@ -2,6 +2,7 @@
 import argparse
 import json
 import math
+import re
 import struct
 from pathlib import Path
 
@@ -9,6 +10,31 @@ from pathlib import Path
 def bounds(box):
     return ([box[0] - abs(box[3]), box[1] - abs(box[7]), box[2] - abs(box[11])],
             [box[0] + abs(box[3]), box[1] + abs(box[7]), box[2] + abs(box[11])])
+
+
+LADDER_RUNG = re.compile(r"^(?:middle|L(\d+))\.b3dm$")
+LEGACY_MIDDLE_LEVEL = 19
+
+
+def rung_level(uri: str):
+    """Native LOD level a Tile ladder rung represents, or None if not a rung."""
+    match = LADDER_RUNG.match(uri.replace("\\", "/").rsplit("/", 1)[-1])
+    if match is None:
+        return None
+    return LEGACY_MIDDLE_LEVEL if match.group(1) is None else int(match.group(1))
+
+
+def ladder_levels(node):
+    """Walk the single-child chain below a Tile root and list its rung levels."""
+    levels = []
+    children = node.get("children", [])
+    while len(children) == 1:
+        level = rung_level(children[0].get("content", {}).get("uri", ""))
+        if level is None:
+            break
+        levels.append(level)
+        children = children[0].get("children", [])
+    return levels
 
 
 def inspect_b3dm(path: Path, require_top_model=True):
@@ -76,7 +102,7 @@ def inspect_b3dm(path: Path, require_top_model=True):
     return positions, indices, (actual_min, actual_max)
 
 
-def validate(root: Path, expected_tiles: int):
+def validate(root: Path, expected_tiles: int, expect_ladder=None):
     tileset = json.loads((root / "tileset.json").read_text(encoding="utf-8"))
     if tileset.get("asset", {}).get("tilesetVersion") != "full-proxy-model-pyramid-v1":
         raise AssertionError("model-pyramid asset marker missing")
@@ -86,6 +112,7 @@ def validate(root: Path, expected_tiles: int):
     model_count = 0
     position_count = 0
     index_count = 0
+    rung_count = 0
     output_root = root.resolve()
 
     def resolve_content(base: Path, uri: str):
@@ -124,7 +151,7 @@ def validate(root: Path, expected_tiles: int):
             visit_external(child, base, current, error)
 
     def visit(node, parent_box=None, parent_error=None):
-        nonlocal external_count, model_count, position_count, index_count
+        nonlocal external_count, model_count, position_count, index_count, rung_count
         if node.get("refine") != "REPLACE":
             raise AssertionError("all model-pyramid nodes must use REPLACE")
         box = node.get("boundingVolume", {}).get("box")
@@ -148,7 +175,14 @@ def validate(root: Path, expected_tiles: int):
                     raise AssertionError(f"external Tile is not staged in the versioned build: {uri}")
                 external_count += 1
                 external = json.loads(content.read_text(encoding="utf-8"))
-                visit_external(external["root"], content.parent)
+                # Carry this node's box and error into the Tile so a break at the
+                # pyramid/Tile boundary is caught, not just breaks inside each.
+                visit_external(external["root"], content.parent, current, error)
+                levels = ladder_levels(external["root"])
+                rung_count += len(levels)
+                if expect_ladder is not None and levels != expect_ladder:
+                    raise AssertionError(
+                        f"Tile ladder mismatch in {uri}: expected {expect_ladder}, found {levels}")
             elif uri.startswith("TopModels/") and uri.endswith(".b3dm"):
                 model_count += 1
                 positions, indices, model_box = inspect_b3dm(content)
@@ -187,15 +221,23 @@ def validate(root: Path, expected_tiles: int):
     if "overview.b3dm" in serialized:
         raise AssertionError("legacy overview is still referenced")
     return {"externalTiles": external_count, "modelTiles": model_count,
-            "positions": position_count, "indices": index_count}
+            "positions": position_count, "indices": index_count,
+            "ladderRungs": rung_count}
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("output", type=Path)
     parser.add_argument("--expected-tiles", type=int, required=True)
+    parser.add_argument("--expect-ladder",
+                        help="comma-separated native LOD levels every Tile must publish, "
+                             "coarse to fine (e.g. 16,17,18,19)")
     args = parser.parse_args()
-    print(json.dumps(validate(args.output.resolve(), args.expected_tiles), separators=(",", ":")))
+    ladder = None
+    if args.expect_ladder:
+        ladder = [int(value) for value in args.expect_ladder.split(",") if value.strip()]
+    print(json.dumps(validate(args.output.resolve(), args.expected_tiles, ladder),
+                     separators=(",", ":")))
 
 
 if __name__ == "__main__":

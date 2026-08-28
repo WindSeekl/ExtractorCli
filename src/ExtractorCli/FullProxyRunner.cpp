@@ -41,10 +41,17 @@ namespace fs = std::filesystem;
 
 namespace {
 constexpr std::uintmax_t GROUP_BYTE_BUDGET = 32ULL * 1024ULL * 1024ULL;
-constexpr double MIDDLE_GEOMETRIC_ERROR = 2.0;
+// Error assigned to a Tile's coarse root (parent.b3dm).  Every native level
+// below it halves this value, so the whole ladder stays monotonically
+// decreasing.  The top pyramid uses the same value for its external wrapper
+// nodes, which keeps the error continuous across the pyramid/Tile boundary.
+constexpr double TILE_ROOT_GEOMETRIC_ERROR = 64.0;
+// Historical name of the L19 rung.  Keeping it preserves compatibility with
+// published results and with middle-lod-report.json consumers.
+constexpr int LEGACY_MIDDLE_LEVEL = 19;
 // Bump this whenever the on-disk tile profile changes.  It prevents a resume
 // run from accepting files emitted by the accidental full-texture build.
-constexpr const char* RUNNER_VERSION = "native-full-proxy-v44-minimal-proxy";
+constexpr const char* RUNNER_VERSION = "native-full-proxy-v45-native-lod-ladder";
 constexpr int GL_REPEAT_VALUE = 10497;
 constexpr int GL_MIRRORED_REPEAT_VALUE = 33648;
 constexpr int GL_CLAMP_TO_EDGE_VALUE = 33071;
@@ -71,6 +78,32 @@ int levelOf(const fs::path& path) {
     std::smatch match;
     const std::string name = path.filename().string();
     return std::regex_search(name, match, level) ? std::stoi(match[1].str()) : -1;
+}
+
+// Which PagedLOD levels this Tile actually ships.  Source datasets differ in
+// depth, so a requested rung that the data does not contain must be skipped
+// rather than hard-coded.  A directory scan is enough: no OSGB is parsed.
+std::set<int> collectSourceLevels(const fs::path& tileDataDirectory) {
+    std::set<int> levels;
+    std::error_code scanError;
+    if (!fs::is_directory(tileDataDirectory, scanError) || scanError) return levels;
+    for (const auto& entry : fs::directory_iterator(tileDataDirectory, scanError)) {
+        if (scanError) break;
+        if (!entry.is_regular_file() || entry.path().extension() != ".osgb") continue;
+        const int level = levelOf(entry.path());
+        if (level >= 0) levels.insert(level);
+    }
+    return levels;
+}
+
+std::string ladderFileName(int level) {
+    return level == LEGACY_MIDDLE_LEVEL ? std::string("middle.b3dm")
+                                        : "L" + std::to_string(level) + ".b3dm";
+}
+
+bool isLadderUri(const std::string& uri) {
+    static const std::regex ladder("^(middle|L[0-9]+)\\.b3dm$");
+    return std::regex_match(uri, ladder);
 }
 
 std::vector<std::string> childReferences(const fs::path& path) {
@@ -477,26 +510,43 @@ bool isExternalTilesetUri(const std::string& uri) {
     return fs::path(uri).extension() == ".json";
 }
 
-int topTreeHeight(const json& node) {
-    int height = 0;
+// Assign a strict halving ladder bottom-up: external wrappers sit at the Tile
+// base error and every pyramid level doubles the level below it.  Interpolating
+// between two endpoints instead made the ratio depend on dataset extent - a
+// small dataset collapsed the whole pyramid onto one error, and a large one
+// spent its range on the top levels and then dropped an order of magnitude in
+// the last step, so Cesium jumped straight from a merged proxy to Tile detail.
+// A ratio fixed by construction cannot do either, and it matches the
+// level-per-doubling geometry of the pyramid itself.  Returns the node's error.
+double applyTopErrors(json& node, double externalError) {
+    node["refine"] = "REPLACE";
+    const std::string uri = node.value("content", json::object()).value("uri", "");
+    double childError = 0.0;
+    bool hasChildren = false;
     if (node.contains("children") && node["children"].is_array()) {
-        for (const auto& child : node["children"]) height = std::max(height, 1 + topTreeHeight(child));
+        for (auto& child : node["children"]) {
+            childError = std::max(childError, applyTopErrors(child, externalError));
+            hasChildren = true;
+        }
     }
-    return height;
+    const double error = (isExternalTilesetUri(uri) || !hasChildren) ? externalError
+                                                                    : childError * 2.0;
+    node["geometricError"] = error;
+    return error;
 }
 
-void applyTopErrors(json& node, double externalError, double rootError, int maximumHeight) {
-    const std::string uri = node.value("content", json::object()).value("uri", "");
-    const int height = topTreeHeight(node);
-    const double fraction = maximumHeight > 0
-        ? static_cast<double>(height) / static_cast<double>(maximumHeight) : 0.0;
-    const double error = isExternalTilesetUri(uri) ? externalError
-        : externalError + (rootError - externalError) * fraction;
-    node["geometricError"] = error;
+// Assign a monotonically decreasing ladder to a staged external Tile tileset.
+// 3D Tiles requires a child's geometric error to be no larger than its
+// parent's; when it is larger, Cesium always refines past that node, so the
+// level is built and published but never displayed at any distance.  Halving
+// per depth keeps every native rung reachable and continuous with the pyramid.
+void applyTileLadderErrors(json& node, double error) {
     node["refine"] = "REPLACE";
-    if (node.contains("children") && node["children"].is_array()) {
-        for (auto& child : node["children"]) applyTopErrors(child, externalError, rootError, maximumHeight);
-    }
+    const bool leaf = !node.contains("children") || !node["children"].is_array()
+        || node["children"].empty();
+    node["geometricError"] = leaf ? 0.0 : error;
+    if (leaf) return;
+    for (auto& child : node["children"]) applyTileLadderErrors(child, error / 2.0);
 }
 
 bool replaceFileAtomically(const fs::path& staged, const fs::path& target, std::string& error) {
@@ -619,6 +669,30 @@ bool stageExternalNode(json& node, const fs::path& sourceDirectory,
     return true;
 }
 
+// validateTopTree() enforces this for the pyramid, but never descended into the
+// staged Tile tilesets, which is how an inverted Tile ladder reached
+// production.  Check the external subtree with the same rule before publishing.
+bool validateErrorMonotonicity(const json& node, double parentError, const std::string& context,
+                               std::string& error) {
+    const double nodeError = node.value("geometricError", -1.0);
+    if (nodeError < 0.0) {
+        error = "Missing geometricError in " + context;
+        return false;
+    }
+    if (nodeError > parentError + 1e-9) {
+        error = "Inverted geometric error in " + context + ": child "
+            + std::to_string(nodeError) + " exceeds parent " + std::to_string(parentError)
+            + " (uri=" + node.value("content", json::object()).value("uri", "<none>") + ")";
+        return false;
+    }
+    if (node.contains("children") && node["children"].is_array()) {
+        for (const auto& child : node["children"]) {
+            if (!validateErrorMonotonicity(child, nodeError, context, error)) return false;
+        }
+    }
+    return true;
+}
+
 // The coarse parent model is allowed to cover less vertical range than its
 // detailed groups.  A Tile bounding volume must nevertheless cover every
 // descendant, otherwise Cesium can cull valid detail geometry before it has a
@@ -687,7 +761,14 @@ bool buildTopModelPyramid(const fs::path& input, const fs::path& output, const f
         // Root georeference is derived from metadata.xml and the output's
         // shared local origin below. A profile transform remains an explicit
         // escape hatch for callers that intentionally override the dataset.
-        {"gltfUpAxis", "Z"}, {"rootGeometricError", 28.0}, {"externalGeometricError", 6.0}
+        {"gltfUpAxis", "Z"}, {"rootGeometricError", 28.0},
+        {"externalGeometricError", TILE_ROOT_GEOMETRIC_ERROR},
+        // Merge budgets per pyramid level (index 0 is L1).  The low levels are
+        // what the camera actually sees between roughly 2 and 5 km, so they
+        // keep their texture; only the wide-area levels are tightened.  The
+        // last entry applies to every deeper level.
+        {"topTextureScaleByLevel", {1.0, 0.75, 0.5, 0.5, 0.5, 0.5}},
+        {"topTargetTrianglesByLevel", {500000, 400000, 300000, 250000, 250000, 250000}}
     };
     bool explicitTransform = false;
     if (!profilePath.empty()) {
@@ -698,7 +779,31 @@ bool buildTopModelPyramid(const fs::path& input, const fs::path& output, const f
         explicitTransform = overrideProfile.contains("transform");
         profile.update(overrideProfile);
     }
-    const double externalError = profile.value("externalGeometricError", 6.0);
+    const double externalError = profile.value("externalGeometricError", TILE_ROOT_GEOMETRIC_ERROR);
+
+    // Per-level merge budgets.  The CLI values remain the fallback so an
+    // explicit --top-target-triangles / --top-texture-scale still wins for
+    // callers that want the old uniform behaviour.  The last curve entry
+    // applies to every level beyond its length.
+    const auto readCurve = [&profile](const char* key, double fallback) {
+        std::vector<double> curve;
+        const auto entry = profile.find(key);
+        if (entry != profile.end() && entry->is_array()) {
+            for (const auto& value : *entry) {
+                if (value.is_number()) curve.push_back(value.get<double>());
+            }
+        }
+        if (curve.empty()) curve.push_back(fallback);
+        return curve;
+    };
+    const std::vector<double> textureScaleCurve = readCurve("topTextureScaleByLevel", textureScale);
+    const std::vector<double> targetTriangleCurve =
+        readCurve("topTargetTrianglesByLevel", static_cast<double>(targetTriangles));
+    const auto curveValue = [](const std::vector<double>& curve, int level) {
+        const std::size_t index = std::min(static_cast<std::size_t>(std::max(level - 1, 0)),
+                                           curve.size() - 1);
+        return curve[index];
+    };
 
     const auto buildTicks = std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();
@@ -783,11 +888,15 @@ bool buildTopModelPyramid(const fs::path& input, const fs::path& output, const f
             return false;
         }
         external["geometricError"] = externalError;
-        external["root"]["geometricError"] = externalError;
         external["asset"]["gltfUpAxis"] = profile.value("gltfUpAxis", "Z");
-        external["asset"]["tilesetVersion"] = "full-proxy-coarse-detail-v1";
+        external["asset"]["tilesetVersion"] = "full-proxy-native-lod-ladder-v1";
         const std::string externalPrefix = "../../../Tiles/" + name + "/";
         if (!stageExternalNode(external["root"], entry.path(), externalPrefix, error)) return false;
+        // Re-derive the whole Tile ladder here so the pyramid and the Tile it
+        // wraps always agree on the base error, whatever the profile sets.
+        applyTileLadderErrors(external["root"], externalError);
+        if (!validateErrorMonotonicity(external["root"], externalError,
+                                       "external Tile " + name, error)) return false;
         if (!expandNodeBoundsToChildren(external["root"], bounds, error)) return false;
         const fs::path stagedExternal = externalBuildDir / (name + ".json");
         {
@@ -857,7 +966,9 @@ bool buildTopModelPyramid(const fs::path& input, const fs::path& output, const f
                 for (const auto& path : inputs) inputPaths.push_back(toUtf8Path(path));
                 const json request = {{"children", std::move(inputPaths)},
                     {"output", {{"proxy", toUtf8Path(proxy)}, {"b3dm", toUtf8Path(b3dm)}}},
-                    {"targetTriangles", targetTriangles}, {"textureScale", textureScale},
+                    {"targetTriangles", static_cast<std::size_t>(
+                        std::max(1.0, curveValue(targetTriangleCurve, level)))},
+                    {"textureScale", curveValue(textureScaleCurve, level)},
                     {"localOrigin", {origin.x(), origin.y(), origin.z()}}};
                 if (mergeProxy(request, response, mergeError)
                         && fs::is_regular_file(proxy) && fs::is_regular_file(b3dm)
@@ -879,10 +990,14 @@ bool buildTopModelPyramid(const fs::path& input, const fs::path& output, const f
     if (!boxFromJson(root.value("boundingVolume", json::object()).value("box", json::array()), rootBounds)) {
         error = "Invalid model-pyramid root bounds"; return false;
     }
-    const double rootError = std::max({externalError, profile.value("rootGeometricError", 28.0),
-                                      (rootBounds._max - rootBounds._min).length() / 64.0});
-    applyTopErrors(root, externalError, rootError, topTreeHeight(root));
-    root["geometricError"] = rootError;
+    // The ladder shape is fixed by construction; the profile value only acts as
+    // a floor on the root, which can never break monotonicity.
+    double rootError = applyTopErrors(root, externalError);
+    const double rootErrorFloor = profile.value("rootGeometricError", 0.0);
+    if (rootErrorFloor > rootError) {
+        rootError = rootErrorFloor;
+        root["geometricError"] = rootError;
+    }
     root["transform"] = transform;
     bool hasRootOverview = false;
     std::string previousRootContent;
@@ -948,10 +1063,19 @@ bool buildTopModelPyramid(const fs::path& input, const fs::path& output, const f
     return true;
 }
 
-bool buildMiddleLods(const fs::path& input, const fs::path& output, const std::string& requestedTile,
-                     int middleMaxLevel, json& report, std::string& error) {
+// Build the native intermediate LOD ladder for every Tile.
+//
+// exportTile() emits only the source PagedLOD root and the deepest leaves, so a
+// dataset whose root node is small (OSGB-01 ships a 13.7 KB root against
+// OSGB-06's 106 KB) has nothing usable between the coarse root and full detail.
+// The source already contains those rungs; this stage merges each requested
+// level natively - no decimation, no texture scaling - and chains them between
+// the Tile root and its detail groups.
+bool buildLodLadder(const fs::path& input, const fs::path& output, const std::string& requestedTile,
+                    const std::vector<int>& requestedLevels, json& report, std::string& error) {
     const fs::path tilesDirectory = output / "Tiles";
     if (!fs::is_directory(tilesDirectory)) { error = "Tile output directory is missing"; return false; }
+    if (requestedLevels.empty()) { error = "No LOD ladder levels were requested"; return false; }
     json completed = json::array(), failed = json::array(), skipped = json::array();
     for (const auto& entry : fs::directory_iterator(tilesDirectory)) {
         if (!entry.is_directory()) continue;
@@ -960,38 +1084,31 @@ bool buildMiddleLods(const fs::path& input, const fs::path& output, const std::s
         const fs::path tilesetPath = entry.path() / "tileset.json";
         json tileset;
         if (!readJsonFile(tilesetPath, tileset) || !tileset.contains("root")) {
-            failed.push_back({{"tile", entry.path().filename().string()}, {"reason", "Invalid Tile tileset"}});
+            failed.push_back({{"tile", tileName}, {"reason", "Invalid Tile tileset"}});
             continue;
         }
+        // Peel a ladder left by an earlier run so the chain is rebuilt from the
+        // original detail groups instead of nesting on top of itself.
         json detailChildren = tileset["root"].value("children", json::array());
-        if (detailChildren.size() == 1) {
-            const std::string uri = detailChildren[0].value("content", json::object()).value("uri", "");
-            if (uri == "middle.b3dm") {
-                // A middle LOD is considered resumable only after both its content and
-                // the atomically-published tileset reference are present. If interruption
-                // happens earlier, regenerate this Tile rather than trusting a partial file.
-                const fs::path middleB3dm = entry.path() / "middle.b3dm";
-                std::error_code fileError;
-                const bool middlePublished = fs::is_regular_file(middleB3dm, fileError)
-                        && !fileError && fs::file_size(middleB3dm, fileError) > 0 && !fileError;
-                if (middlePublished) {
-                    skipped.push_back({{"tile", tileName}, {"reason", "Middle LOD already published"}});
-                    continue;
-                }
-                detailChildren = detailChildren[0].value("children", json::array());
-            }
+        while (detailChildren.size() == 1
+                && isLadderUri(detailChildren[0].value("content", json::object()).value("uri", ""))) {
+            detailChildren = detailChildren[0].value("children", json::array());
         }
-        const fs::path sourceRoot = input / "Data" / tileName / (tileName + ".osgb");
-        std::set<fs::path> visiting;
-        std::vector<Leaf> middleLeaves;
-        collectLeaves(sourceRoot, "middle:" + tileName, middleMaxLevel, visiting, middleLeaves);
-        if (middleLeaves.empty()) {
-            skipped.push_back({{"tile", tileName}, {"reason", "No readable source middle-level node"}});
+        // Only rungs the data actually ships are built.  A requested level this
+        // Tile does not contain is reported, never fabricated.
+        const std::set<int> available = collectSourceLevels(input / "Data" / tileName);
+        std::vector<int> levels;
+        json missing = json::array();
+        for (const int level : requestedLevels) {
+            if (available.count(level)) levels.push_back(level);
+            else missing.push_back(level);
+        }
+        std::sort(levels.begin(), levels.end());
+        if (levels.empty()) {
+            skipped.push_back({{"tile", tileName}, {"reason", "No requested level exists in source"},
+                    {"availableLevels", json(available)}});
             continue;
         }
-        std::vector<std::string> inputs;
-        for (const auto& leaf : middleLeaves) inputs.push_back(toUtf8Path(leaf.path));
-        std::sort(inputs.begin(), inputs.end());
         json sourceReport;
         if (!readJsonFile(entry.path() / "content-report.json", sourceReport)) {
             failed.push_back({{"tile", tileName}, {"reason", "Invalid Tile content report"}});
@@ -1002,54 +1119,97 @@ bool buildMiddleLods(const fs::path& input, const fs::path& output, const std::s
             failed.push_back({{"tile", tileName}, {"reason", "Missing Tile local origin"}});
             continue;
         }
-        const fs::path middleB3dm = entry.path() / "middle.b3dm";
-        const fs::path work = output / "Work" / "middle" / tileName;
-        fs::create_directories(work);
-        const fs::path middleFull = work / "middle.fullbin";
-        const fs::path middleProxy = work / "middle.proxybin";
-        json response;
-        std::string middleError;
-        const json request = {{"inputs", inputs}, {"full", {{"output", toUtf8Path(middleFull)},
-                {"b3dm", toUtf8Path(middleB3dm)}, {"localOrigin", localOrigin}}},
-                {"proxy", {{"output", toUtf8Path(middleProxy)}, {"simplifyRatio", 1.0},
-                {"targetTriangles", 0}, {"textureScale", 1.0}}}};
-        std::cerr << "phase=middle-decode tile=" << tileName << " level=" << middleMaxLevel
-                  << " inputs=" << inputs.size() << std::endl;
-        OSGExtractResult ignored;
-        OSGExtractMetadata metadata;
-        if (!writeGroup(request, response, middleError) || !ReadExtractBinary(toUtf8Path(middleFull), ignored, &metadata, &middleError)
-                || metadata.triangleCount == 0 || !hasValidBoundingBox(metadata)) {
-            fs::remove(middleB3dm);
-            fs::remove_all(work);
-            failed.push_back({{"tile", tileName}, {"reason", middleError.empty()
-                    ? "Invalid middle LOD output" : middleError}});
-            continue;
+        const fs::path sourceRoot = input / "Data" / tileName / (tileName + ".osgb");
+        const fs::path work = output / "Work" / "lod" / tileName;
+        json rungs = json::array(), builtLevels = json::array();
+        std::string tileError;
+        bool tileFailed = false;
+        for (const int level : levels) {
+            const fs::path b3dm = entry.path() / ladderFileName(level);
+            std::error_code fileError;
+            // A rung is resumable only when its content is present and
+            // non-empty; a truncated file from an interrupted run is rebuilt.
+            const bool published = fs::is_regular_file(b3dm, fileError) && !fileError
+                    && fs::file_size(b3dm, fileError) > 0 && !fileError;
+            if (!published) {
+                std::set<fs::path> visiting;
+                std::vector<Leaf> levelLeaves;
+                collectLeaves(sourceRoot, "lod:" + tileName + ":" + std::to_string(level),
+                              level, visiting, levelLeaves);
+                if (levelLeaves.empty()) { missing.push_back(level); continue; }
+                std::vector<std::string> inputs;
+                for (const auto& leaf : levelLeaves) inputs.push_back(toUtf8Path(leaf.path));
+                std::sort(inputs.begin(), inputs.end());
+                fs::create_directories(work);
+                const fs::path levelFull = work / ("L" + std::to_string(level) + ".fullbin");
+                const fs::path levelProxy = work / ("L" + std::to_string(level) + ".proxybin");
+                // Native quality: a faithful merge of the source nodes at this
+                // level, never a decimation of the level below it.
+                const json request = {{"inputs", inputs},
+                        {"full", {{"output", toUtf8Path(levelFull)}, {"b3dm", toUtf8Path(b3dm)},
+                                  {"localOrigin", localOrigin}}},
+                        {"proxy", {{"output", toUtf8Path(levelProxy)}, {"simplifyRatio", 1.0},
+                                   {"targetTriangles", 0}, {"textureScale", 1.0}}}};
+                std::cerr << "phase=lod-decode tile=" << tileName << " level=" << level
+                          << " inputs=" << inputs.size() << std::endl;
+                json response;
+                OSGExtractResult ignored;
+                OSGExtractMetadata metadata;
+                if (!writeGroup(request, response, tileError)
+                        || !ReadExtractBinary(toUtf8Path(levelFull), ignored, &metadata, &tileError)
+                        || metadata.triangleCount == 0 || !hasValidBoundingBox(metadata)) {
+                    fs::remove(b3dm);
+                    failed.push_back({{"tile", tileName}, {"level", level},
+                            {"reason", tileError.empty() ? "Invalid LOD output" : tileError}});
+                    tileFailed = true;
+                    break;
+                }
+            }
+            rungs.push_back(json{{"boundingVolume", tileset["root"].value("boundingVolume", json::object())},
+                    {"refine", "REPLACE"}, {"content", {{"uri", ladderFileName(level)}}}});
+            builtLevels.push_back(level);
         }
         fs::remove_all(work);
-        json middle = {{"boundingVolume", tileset["root"].value("boundingVolume", json::object())},
-                {"geometricError", MIDDLE_GEOMETRIC_ERROR}, {"refine", "REPLACE"},
-                {"content", {{"uri", "middle.b3dm"}}}, {"children", detailChildren}};
-        tileset["root"]["children"] = json::array({std::move(middle)});
-        const fs::path staged = tilesetPath.string() + ".middle.tmp";
+        if (tileFailed) continue;
+        if (rungs.empty()) {
+            skipped.push_back({{"tile", tileName}, {"reason", "No readable source node at any requested level"}});
+            continue;
+        }
+        // Chain the rungs coarse-to-fine between the Tile root and its groups.
+        // Geometric errors are assigned at publication by applyTileLadderErrors,
+        // the single place that knows the dataset-wide base error.
+        json chain = std::move(detailChildren);
+        for (auto rung = rungs.rbegin(); rung != rungs.rend(); ++rung) {
+            (*rung)["children"] = std::move(chain);
+            chain = json::array({std::move(*rung)});
+        }
+        tileset["root"]["children"] = std::move(chain);
+        // Keep the standalone Tile tileset valid on its own.  The publisher
+        // re-runs this with the dataset's base error, but a file that ships
+        // nodes without a geometricError is invalid 3D Tiles in the meantime.
+        applyTileLadderErrors(tileset["root"], TILE_ROOT_GEOMETRIC_ERROR);
+        tileset["geometricError"] = TILE_ROOT_GEOMETRIC_ERROR;
+        const fs::path staged = tilesetPath.string() + ".ladder.tmp";
         {
             std::ofstream stream(staged);
             stream << tileset.dump(2);
             if (!stream) {
                 fs::remove(staged);
-                failed.push_back({{"tile", entry.path().filename().string()}, {"reason", "Failed to stage Tile tileset"}});
+                failed.push_back({{"tile", tileName}, {"reason", "Failed to stage Tile tileset"}});
                 continue;
             }
         }
-        if (!replaceFileAtomically(staged, tilesetPath, middleError)) {
+        if (!replaceFileAtomically(staged, tilesetPath, tileError)) {
             fs::remove(staged);
-            failed.push_back({{"tile", entry.path().filename().string()}, {"reason", middleError}});
+            failed.push_back({{"tile", tileName}, {"reason", tileError}});
             continue;
         }
-        completed.push_back({{"tile", tileName}, {"inputs", inputs.size()}, {"sourceLevel", middleMaxLevel},
-                {"triangles", metadata.triangleCount}, {"b3dm", toUtf8Path(middleB3dm)}});
+        completed.push_back({{"tile", tileName}, {"levels", builtLevels}, {"missingLevels", missing}});
     }
+    json requested = json::array();
+    for (const int level : requestedLevels) requested.push_back(level);
     report = {{"completed", completed}, {"failed", failed}, {"skipped", skipped},
-              {"sourceLevel", middleMaxLevel}};
+              {"requestedLevels", requested}};
     const fs::path reportPath = output / "middle-lod-report.json";
     const fs::path stagedReport = reportPath.string() + ".tmp";
     std::ofstream(stagedReport) << report.dump(2);
@@ -1057,7 +1217,7 @@ bool buildMiddleLods(const fs::path& input, const fs::path& output, const std::s
     if (!replaceFileAtomically(stagedReport, reportPath, publishError)) {
         fs::remove(stagedReport); error = publishError; return false;
     }
-    std::cout << "middleLodCompleted=" << completed.size() << " failed=" << failed.size()
+    std::cout << "lodLadderCompleted=" << completed.size() << " failed=" << failed.size()
               << " skipped=" << skipped.size() << std::endl;
     return true;
 }
@@ -1173,8 +1333,12 @@ bool exportTile(const fs::path& output, const fs::path& tileRoot, int maxLevel,
     // parent.b3dm was produced directly from its model and texture above; do not
     // synthesize a replacement by rasterizing all detailed children.
     const fs::path rootB3dm = parentB3dm;
-    json tileset = {{"asset", {{"version", "1.0"}}}, {"geometricError", 512.0},
-            {"root", {{"boundingVolume", {{"box", rootBox}}}, {"geometricError", 512.0}, {"refine", "REPLACE"},
+    // Placeholder ladder: the group children are terminal, the root carries the
+    // dataset base error.  buildLodLadder() inserts the native rungs and
+    // applyTileLadderErrors() assigns the final halving ladder at publication.
+    json tileset = {{"asset", {{"version", "1.0"}}}, {"geometricError", TILE_ROOT_GEOMETRIC_ERROR},
+            {"root", {{"boundingVolume", {{"box", rootBox}}}, {"geometricError", TILE_ROOT_GEOMETRIC_ERROR},
+                    {"refine", "REPLACE"},
                     {"content", {{"uri", rootB3dm.filename().string()}}}, {"children", children}}}};
     std::ofstream(tileDir / "tileset.json") << tileset.dump(2);
     std::ofstream(tileDir / "content-report.json") << json{{"runnerVersion", RUNNER_VERSION}, {"tileName", tileName},
@@ -1201,10 +1365,11 @@ int main(int argc, char** argv) {
     fs::path manifestPath;
     fs::path profilePath;
     bool buildTopPyramid = false;
-    bool buildMiddleLodsOnly = false;
-    // This dataset's detail leaves are normally L22.  L19 is the useful
-    // middle level: it retains city form while avoiding the L20 texture cost.
-    int middleMaxLevel = 19;
+    bool buildLadderOnly = false;
+    // Native rungs inserted between the Tile root and its detail groups.  The
+    // source is scanned per Tile, so a level absent from a dataset is skipped
+    // rather than failing the run.
+    std::vector<int> lodLevels = {16, 17, 18, LEGACY_MIDDLE_LEVEL};
     std::size_t topTargetTriangles = 250000;
     double topTextureScale = 0.5;
     osg::Vec3d origin(0.0, 0.0, 0.0);
@@ -1218,8 +1383,24 @@ int main(int argc, char** argv) {
         else if (arg == "--manifest" && i + 1 < argc) manifestPath = argv[++i];
         else if (arg == "--profile" && i + 1 < argc) profilePath = argv[++i];
         else if (arg == "--build-top-pyramid") buildTopPyramid = true;
-        else if (arg == "--build-middle-lods") buildMiddleLodsOnly = true;
-        else if (arg == "--middle-max-level" && i + 1 < argc) middleMaxLevel = std::stoi(argv[++i]);
+        else if (arg == "--build-lod-ladder") buildLadderOnly = true;
+        else if (arg == "--lod-levels" && i + 1 < argc) {
+            lodLevels.clear();
+            std::stringstream levelStream(argv[++i]);
+            std::string token;
+            while (std::getline(levelStream, token, ',')) {
+                try {
+                    const int level = std::stoi(token);
+                    if (level >= 0) lodLevels.push_back(level);
+                } catch (const std::exception&) {
+                    std::cerr << "Invalid --lod-levels entry: " << token << std::endl;
+                    return 2;
+                }
+            }
+        }
+        // Legacy spelling: a single-rung ladder at the requested level.
+        else if (arg == "--build-middle-lods") buildLadderOnly = true;
+        else if (arg == "--middle-max-level" && i + 1 < argc) lodLevels = {std::stoi(argv[++i])};
         else if (arg == "--top-target-triangles" && i + 1 < argc) topTargetTriangles = std::stoull(argv[++i]);
         else if (arg == "--top-texture-scale" && i + 1 < argc) topTextureScale = std::stod(argv[++i]);
         else if (arg == "--local-origin" && i + 3 < argc) {
@@ -1233,14 +1414,14 @@ int main(int argc, char** argv) {
     }
     const fs::path data = input / "Data";
     if (input.empty() || output.empty() || !fs::is_directory(data)) {
-        std::cerr << "Usage: FullProxyRunner --input <OSGB root> --output <output root> [--threads N] [--tile Tile_name] [--max-level N] [--local-origin x y z] [--manifest PATH] [--build-middle-lods] [--middle-max-level N] [--build-top-pyramid] [--profile PATH]" << std::endl;
+        std::cerr << "Usage: FullProxyRunner --input <OSGB root> --output <output root> [--threads N] [--tile Tile_name] [--max-level N] [--local-origin x y z] [--manifest PATH] [--build-lod-ladder] [--lod-levels 16,17,18,19] [--build-top-pyramid] [--profile PATH]" << std::endl;
         return 2;
     }
-    if (buildMiddleLodsOnly) {
-        json middleReport;
-        std::string middleError;
-        if (!buildMiddleLods(input, output, requestedTile, middleMaxLevel, middleReport, middleError)) {
-            std::cerr << "middleLodFailed=" << middleError << std::endl;
+    if (buildLadderOnly) {
+        json ladderReport;
+        std::string ladderError;
+        if (!buildLodLadder(input, output, requestedTile, lodLevels, ladderReport, ladderError)) {
+            std::cerr << "lodLadderFailed=" << ladderError << std::endl;
             return 1;
         }
         return 0;
